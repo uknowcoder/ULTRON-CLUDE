@@ -1364,16 +1364,22 @@ def _coding_voice_reply(conv: str, said: str) -> str | None:
         return intent.clarification_question
     result = _run_tool(conv, "coding_agent", intent.to_tool_args(), said)
     # _run_tool_raw wraps Claude Code output as "UNTRUSTED DATA from ...\n{json}"
-    # for the LLM; speak only the already-redacted voice summary directly.
+    # for the LLM; speak only the already-redacted voice summary directly, and
+    # never speak raw JSON or internal banners on parse failure.
     prefix = "UNTRUSTED DATA from Claude Code output"
-    if isinstance(result, str) and result.startswith(prefix) and "\n" in result:
+    if isinstance(result, str) and result.startswith(prefix):
+        if "\n" not in result:
+            return "Claude Code returned an unreadable response."
         raw_json = result.split("\n", 1)[1].strip()
         try:
             payload = json.loads(raw_json)
-            if isinstance(payload, dict) and isinstance(payload.get("summary"), str):
-                return payload["summary"]
         except json.JSONDecodeError:
-            pass
+            return "Claude Code returned an unreadable response."
+        if isinstance(payload, dict) and isinstance(payload.get("summary"), str):
+            summary = payload["summary"].strip()
+            if summary:
+                return summary
+        return "Claude Code returned an unreadable response."
     return result
 
 

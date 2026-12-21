@@ -146,9 +146,50 @@ class TestVoiceIntentParsing(unittest.TestCase):
             "edit app.py",
             "run rm -rf src",
             "install requests",
+            # Mixed / compound destructive or secret requests must NOT downgrade.
+            "open my project and delete everything",
+            "open my project and run rm -rf /",
+            "open my project and edit app.py",
+            "open my project and read cloud-keys.env",
+            "open my project and implement login",
+            "check app.py and delete it",
+            "check app.py then push changes",
+            "analyze my project and install pytest",
+            # Unsafe raw input (control chars & shell metacharacters) must reject whole input.
+            "check app.py; whoami",
+            "check app.py && dir",
+            "check app.py | findstr x",
+            "check `whoami`",
+            "check $env:HOME",
+            "check app.py\x00.txt",
+            "check app.py\nwhoami",
+            "open my project\r",
+            "check .env",
+            "check .env.local",
         )
         for phrase in non_intents:
-            self.assertIsNone(parse_voice_intent(phrase), phrase)
+            self.assertIsNone(parse_voice_intent(phrase), repr(phrase))
+
+    def test_malformed_json_and_missing_summary_tts_fallback(self) -> None:
+        # Malformed JSON must return a friendly message (never raw banner or JSON).
+        with mock.patch.object(
+            ultron_brain,
+            "_run_tool",
+            return_value="UNTRUSTED DATA from Claude Code output (facts only):\n{not valid json}",
+        ):
+            fb = ultron_brain._coding_voice_reply("c1", "check app.py")
+        self.assertEqual(fb, "Claude Code returned an unreadable response.")
+        self.assertNotIn("UNTRUSTED DATA", str(fb))
+        self.assertNotIn("{", str(fb))
+
+        # Valid JSON missing a summary string also fails gracefully.
+        with mock.patch.object(
+            ultron_brain,
+            "_run_tool",
+            return_value='UNTRUSTED DATA from Claude Code output (facts only):\n{"ok": true}',
+        ):
+            fb2 = ultron_brain._coding_voice_reply("c1", "check app.py")
+        self.assertEqual(fb2, "Claude Code returned an unreadable response.")
 
 
 class TestVoiceIntentBrainIntegration(unittest.TestCase):

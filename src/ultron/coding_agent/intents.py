@@ -50,6 +50,31 @@ _FILE_TOKEN = re.compile(
     re.I,
 )
 
+# Unsafe raw voice input (checked BEFORE normalization so no prefix is parsed).
+_UNSAFE_RAW_INPUT = re.compile(r"[;&|`$<>]")
+
+# Protected credential filenames that must never pass through voice routing.
+_PROTECTED_SECRET_REF = re.compile(
+    r"(?:cloud-keys\.env|owner\.key|\.omniroute|\.ssh|id_rsa|id_ed25519|\.env(?:\.[A-Za-z0-9_-]+)?)\b",
+    re.I,
+)
+
+# Destructive or Level 2/3 action verbs after "and"/"then" or at the start of a
+# compound clause must NOT be downgraded into read-only analyze/explain intents.
+_DISALLOWED_CLAUSE_VERBS = re.compile(
+    r"\b(?:delete|remove|rm|erase|edit|modify|update|overwrite|create|write|"
+    r"refactor|run|exec|execute|install|uninstall|push|reset|clean|commit|"
+    r"implement|patch|migrate|deploy|sudo|runas|chmod|chown|kill)\b",
+    re.I,
+)
+_DISALLOWED_COMPOUND_CLAUSE = re.compile(
+    r"\b(?:and|then)\b[^.?!]*\b(?:delete|remove|rm|erase|edit|modify|update|"
+    r"overwrite|create|write|refactor|run|exec|execute|install|uninstall|"
+    r"push|reset|clean|commit|implement|patch|migrate|deploy|sudo|runas|"
+    r"chmod|chown|kill)\b",
+    re.I,
+)
+
 # Explicit coding-domain non-project nouns to avoid hijacking "check my email", etc.
 _NON_CODING_CHECK = re.compile(
     r"\b(email|mail|inbox|gmail|weather|calendar|meeting|reminders?|clipboard|screen|news|battery|volume|brightness|time|date|timer|alarm)\b",
@@ -129,8 +154,12 @@ def _parse_open_project(text: str) -> VoiceIntent | None:
         return None
 
     raw_name = (m.group("before") or m.group("after") or "").strip()
-    # Guard against "open my project" combined with an unrelated non-coding request.
-    if tail and _NON_CODING_CHECK.search(tail):
+    # Guard against "open my project" combined with unrelated, secret, or L2/L3 requests.
+    if tail and (
+        _NON_CODING_CHECK.search(tail)
+        or _PROTECTED_SECRET_REF.search(tail)
+        or _DISALLOWED_CLAUSE_VERBS.search(tail)
+    ):
         return None
 
     project = _clean_project_name(raw_name) if raw_name else None
@@ -155,12 +184,25 @@ def parse_voice_intent(text: str) -> VoiceIntent | None:
     or Level 2/3 modification/shell requests (which must never auto-execute from
     a fast-path voice intent).
     """
+    if not isinstance(text, str) or not text:
+        return None
+    # Reject control/NUL chars and shell metacharacters on RAW input so no safe
+    # prefix (e.g. "check app.py; whoami") is partially parsed.
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    if _UNSAFE_RAW_INPUT.search(text):
+        return None
+
     norm = normalize_voice_text(text)
     if not norm:
         return None
 
-    # Never trigger on negated commands or informational questions.
+    # Never trigger on negated commands, secret refs, or mixed destructive compounds.
     if _NEGATED.search(norm):
+        return None
+    if _PROTECTED_SECRET_REF.search(norm):
+        return None
+    if _DISALLOWED_COMPOUND_CLAUSE.search(norm):
         return None
     if re.fullmatch(r"(?:yes|yeah|yep|yup|no|nope|nah|ok|okay|sure|cancel|stop)", norm, re.I):
         return None
