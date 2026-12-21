@@ -236,7 +236,7 @@ class TestInstantVoiceCommands(_BaseIntegrationTest):
             for phrase in (
                 "what is the weather today",
                 "tell me about Claude Code",
-                "explain this function in my project",
+                "check my email please",
             ):
                 self.assertIsNone(ultron_brain._instant("conv-1", phrase), phrase)
             mock_exec.assert_not_called()

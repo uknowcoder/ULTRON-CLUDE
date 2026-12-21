@@ -1341,41 +1341,46 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
         ),
     ),
     (
-        re.compile(
-            r"(launch|start|open)( the)? claude code",
-            re.I,
-        ),
-        lambda m: (
-            ("coding_agent", {"action": "launch"}) if coding_agent_enabled() else None
-        ),
-    ),
-    (
-        re.compile(
-            r"(show|check|what('?s| is))( the| my)? (current )?(coding |claude code )?task status"
-            r"|coding (agent |task )?status|claude code status",
-            re.I,
-        ),
-        lambda m: (
-            ("coding_agent", {"action": "status"}) if coding_agent_enabled() else None
-        ),
-    ),
-    (
-        re.compile(
-            r"(stop|cancel|abort)( the| my)? (current )?(coding task|claude code( task)?)",
-            re.I,
-        ),
-        lambda m: (
-            ("coding_agent", {"action": "stop"}) if coding_agent_enabled() else None
-        ),
-    ),
-    (
         re.compile(r"(open|launch|start) ([a-z][a-z ]{1,30})", re.I),
         lambda m: ("open_app", {"name": m.group(2).strip()}),
     ),
 ]
 
 
+def _coding_voice_reply(conv: str, said: str) -> str | None:
+    """Route recognized Phase 5.1 coding-agent voice intents safely.
+
+    Never bypasses Owner Lock, redaction, audit logging, allowlist checks, or
+    Level 1 read-only / Level 2-3 approval boundaries.
+    """
+    if not coding_agent_enabled():
+        return None
+    from ultron.coding_agent.intents import parse_voice_intent
+
+    intent = parse_voice_intent(said)
+    if intent is None:
+        return None
+    if intent.needs_clarification:
+        return intent.clarification_question
+    result = _run_tool(conv, "coding_agent", intent.to_tool_args(), said)
+    # _run_tool_raw wraps Claude Code output as "UNTRUSTED DATA from ...\n{json}"
+    # for the LLM; speak only the already-redacted voice summary directly.
+    prefix = "UNTRUSTED DATA from Claude Code output"
+    if isinstance(result, str) and result.startswith(prefix) and "\n" in result:
+        raw_json = result.split("\n", 1)[1].strip()
+        try:
+            payload = json.loads(raw_json)
+            if isinstance(payload, dict) and isinstance(payload.get("summary"), str):
+                return payload["summary"]
+        except json.JSONDecodeError:
+            pass
+    return result
+
+
 def _instant(conv: str, said: str) -> str | None:
+    coding = _coding_voice_reply(conv, said)
+    if coding is not None:
+        return coding
     text = _FILLER.sub("", said.strip())
     for pat, act in _INSTANT:
         m = pat.fullmatch(text)
@@ -1417,6 +1422,10 @@ _HEARD_FIXES = [
     (
         re.compile(r"\b(?:sentinal|centinel|centennial|sentinel's)\b(?=\s+mode)", re.I),
         "sentinel",
+    ),
+    (
+        re.compile(r"\b(?:claud|cloud|clawed|clod|clode)\s+code\b", re.I),
+        "Claude Code",
     ),
 ]
 

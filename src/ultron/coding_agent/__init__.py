@@ -38,6 +38,11 @@ from ultron.coding_agent.config import (
     ProjectEntry,
     load_config,
 )
+from ultron.coding_agent.intents import (
+    VoiceIntent,
+    normalize_voice_text,
+    parse_voice_intent,
+)
 from ultron.coding_agent.permissions import (
     FORBIDDEN_FLAGS,
     LEVEL_2_TOOLS,
@@ -108,6 +113,7 @@ __all__ = [
     "TraversalError",
     "UnauthorizedProjectError",
     "UnsafeLinkError",
+    "VoiceIntent",
     "assert_safe_argv",
     "build_approved_argv",
     "build_read_only_argv",
@@ -118,7 +124,9 @@ __all__ = [
     "is_restricted_path",
     "is_sensitive_filename",
     "load_config",
+    "normalize_voice_text",
     "parse_claude_json_output",
+    "parse_voice_intent",
     "resolve_claude_executable",
     "summarize_for_voice",
     "validate_level_3_command",

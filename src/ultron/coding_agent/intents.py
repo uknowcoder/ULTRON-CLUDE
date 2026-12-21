@@ -1,0 +1,355 @@
+"""Deterministic voice-intent recognition for OpenUltron's Claude Code agent.
+
+Converts natural-language speech transcripts (e.g. ``"open my project"``,
+``"check this file"``, ``"investigate the login bug in my project"``) into a
+structured :class:`VoiceIntent` — or ``None`` when the phrase is unrelated,
+negated, or should go to normal OpenUltron chat.
+
+Safety design:
+- Pure and side-effect-free: never executes commands, never modifies files, and
+  never creates or approves Level 2/3 requests.
+- Rejects negated phrases (``"don't open my project"``, ``"do not analyze"``).
+- Rejects meta-questions (``"what is Claude Code"``, ``"tell me about ..."``).
+- Asks for clarification when a demonstrative target (``"this file"``,
+  ``"this function"``, ``"this bug"``) is ambiguous instead of guessing.
+- Leaves all authorization, path containment, Owner Lock, and permission checks
+  to ``CodingAgentRouter`` and ``ultron_brain._run_tool_raw()``.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any
+
+# Common Whisper / browser STT mishearings of "Claude Code".
+_STT_CLAUDE = re.compile(r"\b(?:claud|cloud|clawed|clod|clode)\s+code\b", re.I)
+
+# Leading/trailing wake-word & politeness filler.
+_LEAD_FILLER = re.compile(
+    r"^\W*(?:(?:hey|ok|okay|hi)\s+)?(?:ultron\W+)?(?:please\s+|can you\s+|could you\s+|would you\s+)?",
+    re.I,
+)
+_TRAIL_FILLER = re.compile(r"[\s.?!,]+(?:please|ultron|sir|for me|right now|now)?[\s.?!,]*$", re.I)
+
+# Explicit negation before an action verb prevents accidental triggering.
+_NEGATED = re.compile(
+    r"^\s*(?:don'?t|do not|never|stop trying to|please don'?t|no don'?t)\b",
+    re.I,
+)
+
+# Informational questions about Claude Code / concepts belong to normal chat.
+_META_QUESTION = re.compile(
+    r"^\s*(?:what|who|why|when|where|tell me about|explain what|define)\b",
+    re.I,
+)
+
+# Recognizable source file token (e.g. "app.py", "src/main.ts", "tests\a.py").
+_FILE_TOKEN = re.compile(
+    r"(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.(?:py|js|mjs|ts|tsx|jsx|json|toml|yaml|yml|md|rs|go|java|cs|cpp|c|h|html|css|sh|cmd|ps1|sql|txt)\b",
+    re.I,
+)
+
+# Explicit coding-domain non-project nouns to avoid hijacking "check my email", etc.
+_NON_CODING_CHECK = re.compile(
+    r"\b(email|mail|inbox|gmail|weather|calendar|meeting|reminders?|clipboard|screen|news|battery|volume|brightness|time|date|timer|alarm)\b",
+    re.I,
+)
+
+_TRAILING_CODE_CLAUSE = re.compile(
+    r"\s+(?:and|to)\s+(?:explain|analyze|analyse|review|check|describe|summarize|summarise)\b.*$",
+    re.I,
+)
+_IN_MY_PROJECT = re.compile(r"\s+in\s+(?:my|the)\s+(?:(?P<proj>.+?)\s+)?project$", re.I)
+_TRAILING_PROJECT_WORDS = re.compile(r"^(?:my|the)\s+|\s+project$", re.I)
+
+
+@dataclass(frozen=True)
+class VoiceIntent:
+    """Structured coding-agent intent recognized from a voice transcript."""
+
+    action: str
+    project: str | None = None
+    prompt: str = ""
+    target_file: str | None = None
+    needs_clarification: bool = False
+    clarification_question: str = ""
+
+    def to_tool_args(self) -> dict[str, Any]:
+        """Convert this intent into ``coding_agent`` tool arguments."""
+        args: dict[str, Any] = {"action": self.action}
+        if self.project:
+            args["project"] = self.project
+        if self.prompt:
+            args["prompt"] = self.prompt
+        if self.target_file:
+            args["target_file"] = self.target_file
+        return args
+
+
+def normalize_voice_text(text: str) -> str:
+    """Strip wake-word/politeness filler and normalize common STT mishearings."""
+    cleaned = _STT_CLAUDE.sub("Claude Code", (text or "").strip())
+    cleaned = _LEAD_FILLER.sub("", cleaned)
+    cleaned = _TRAIL_FILLER.sub("", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _clean_project_name(raw: str) -> str | None:
+    name = _TRAILING_PROJECT_WORDS.sub("", raw.strip()).strip(" .,'\"")
+    if not name or name.lower() in ("my", "the", "this", "that", "current", "active", "a"):
+        return None
+    return name
+
+
+def _extract_file_token(text: str) -> str | None:
+    m = _FILE_TOKEN.search(text)
+    if not m:
+        return None
+    return m.group(0).strip()
+
+
+def _parse_open_project(text: str) -> VoiceIntent | None:
+    # Split optional follow-up clause after "project" so "switch to my project"
+    # keeps working and "and explain its architecture" is never swallowed.
+    split_m = re.match(
+        r"^(?P<head>.+?\bproject(?:\s+(?!and\b|to\b)[A-Za-z0-9_.-]+)?)\s+(?:and|to)\s+(?P<tail>.+)$",
+        text,
+        re.I,
+    )
+    head = split_m.group("head").strip() if split_m else text
+    tail = split_m.group("tail").strip() if split_m else ""
+
+    m = re.fullmatch(
+        r"(?:open|switch to|load)(?:\s+(?:my|the))?\s+(?:(?P<before>[A-Za-z0-9][A-Za-z0-9 _.-]{0,60}?)\s+)?project(?:\s+(?P<after>[A-Za-z0-9][A-Za-z0-9 _.-]{0,60}?))?",
+        head,
+        re.I,
+    )
+    if not m:
+        return None
+
+    raw_name = (m.group("before") or m.group("after") or "").strip()
+    # Guard against "open my project" combined with an unrelated non-coding request.
+    if tail and _NON_CODING_CHECK.search(tail):
+        return None
+
+    project = _clean_project_name(raw_name) if raw_name else None
+    if tail:
+        if re.search(
+            r"\b(?:architecture|structure|overview|analyze|analyse|review|explain)\b",
+            tail,
+            re.I,
+        ):
+            return VoiceIntent(action="analyze", project=project, prompt=tail)
+        if re.search(r"\b(?:bug|issue|error|crash|investigate|debug)\b", tail, re.I):
+            return VoiceIntent(action="investigate", project=project, prompt=tail)
+        return VoiceIntent(action="analyze", project=project, prompt=tail)
+
+    return VoiceIntent(action="open_project", project=project)
+
+
+def parse_voice_intent(text: str) -> VoiceIntent | None:
+    """Parse a user voice transcript into a safe :class:`VoiceIntent` or ``None``.
+
+    Returns ``None`` for unrelated utterances, negated commands, meta-questions,
+    or Level 2/3 modification/shell requests (which must never auto-execute from
+    a fast-path voice intent).
+    """
+    norm = normalize_voice_text(text)
+    if not norm:
+        return None
+
+    # Never trigger on negated commands or informational questions.
+    if _NEGATED.search(norm):
+        return None
+    if re.fullmatch(r"(?:yes|yeah|yep|yup|no|nope|nah|ok|okay|sure|cancel|stop)", norm, re.I):
+        return None
+
+    # 1. Status (allow "what is the coding task status" before meta-question guard)
+    if re.fullmatch(
+        r"(?:show|check|what(?:'?s| is)|get)(?:\s+(?:the|my))?(?:\s+current)?\s+(?:coding|claude code)\s+(?:agent\s+|task\s+)?status"
+        r"|(?:show|check|what(?:'?s| is))(?:\s+(?:the|my))?(?:\s+current)?\s+task status"
+        r"|coding\s+(?:agent\s+|task\s+)?status|claude code status"
+        r"|is\s+(?:claude code|the coding task|the coding agent)\s+(?:still\s+)?running",
+        norm,
+        re.I,
+    ):
+        return VoiceIntent(action="status")
+
+    # 2. Stop / cancel
+    if re.fullmatch(
+        r"(?:stop|cancel|abort|kill|halt)(?:\s+(?:the|my))?(?:\s+current)?\s+(?:coding(?:\s+agent)?\s+task|claude code(?:\s+task)?)",
+        norm,
+        re.I,
+    ):
+        return VoiceIntent(action="stop")
+
+    # 3. Launch Claude Code
+    if re.fullmatch(
+        r"(?:launch|start|open|boot)(?:\s+the)?\s+claude code",
+        norm,
+        re.I,
+    ):
+        return VoiceIntent(action="launch")
+
+    # Block informational questions after status/stop/launch checks.
+    if _META_QUESTION.search(norm):
+        return None
+
+    # 4. List authorized projects
+    if re.fullmatch(
+        r"(?:list|show)(?:\s+my|\s+the)?(?:\s+(?:authorized|allowed|coding))?\s+projects"
+        r"|which projects are (?:authorized|allowed)",
+        norm,
+        re.I,
+    ):
+        return VoiceIntent(action="list_projects")
+
+    # 5. Open project (with optional follow-up read-only clause, e.g. "open my X project and explain its architecture")
+    opened = _parse_open_project(norm)
+    if opened is not None:
+        return opened
+
+    # 6. Check / inspect / review a file ("check this file", "check app.py", "review src/main.py")
+    if re.fullmatch(
+        r"(?:check|inspect|review|read|scan|look at)(?:\s+(?:this|that|the))?\s+(?:file|source file|code file|script|module)",
+        norm,
+        re.I,
+    ):
+        return VoiceIntent(
+            action="explain",
+            needs_clarification=True,
+            clarification_question="Which file in your project would you like me to check?",
+        )
+
+    m_check = re.fullmatch(
+        r"(?:check|inspect|review|scan|read)(?:\s+(?:the\s+)?file)?\s+(?P<rest>.+)",
+        norm,
+        re.I,
+    )
+    if m_check:
+        rest = m_check.group("rest").strip()
+        if _NON_CODING_CHECK.search(rest):
+            return None
+        file_tok = _extract_file_token(rest)
+        if file_tok:
+            proj_match = _IN_MY_PROJECT.search(rest)
+            proj = _clean_project_name(proj_match.group("proj") or "") if proj_match else None
+            return VoiceIntent(
+                action="explain",
+                project=proj,
+                target_file=file_tok,
+                prompt=f"Check and explain {file_tok} without modifying any files.",
+            )
+
+    # 7. Analyze project / architecture
+    m_analyze = re.fullmatch(
+        r"(?:analyze|analyse|review|summarize|summarise|inspect)(?:\s+(?:this|that|the|my))?(?:\s+(?P<proj>[A-Za-z0-9][A-Za-z0-9 _.-]{0,60}?))?\s+(?:project|codebase|repo|repository)(?P<tail>\s+.+)?",
+        norm,
+        re.I,
+    )
+    if m_analyze:
+        proj = _clean_project_name(m_analyze.group("proj") or "")
+        tail = (m_analyze.group("tail") or "").strip()
+        return VoiceIntent(
+            action="analyze",
+            project=proj,
+            prompt=tail or "Explain the project structure and architecture.",
+        )
+
+    # 8. Explain function / class / file
+    if re.fullmatch(
+        r"explain(?:\s+(?:this|that|the))?\s+(?:function|method|class|file|code|module|bug|error)",
+        norm,
+        re.I,
+    ):
+        return VoiceIntent(
+            action="explain",
+            needs_clarification=True,
+            clarification_question="Which file, function, or class should I explain?",
+        )
+
+    m_explain = re.fullmatch(
+        r"explain(?:\s+(?:the\s+)?(?:file|function|method|class|module))?\s+(?P<target>.+)",
+        norm,
+        re.I,
+    )
+    if m_explain:
+        target = m_explain.group("target").strip()
+        file_tok = _extract_file_token(target)
+        proj_match = _IN_MY_PROJECT.search(target)
+        proj = _clean_project_name(proj_match.group("proj") or "") if proj_match else None
+        if file_tok or re.search(r"\b(?:function|method|class|module|architecture|codebase|repo)\b", norm, re.I):
+            return VoiceIntent(
+                action="explain" if file_tok else "analyze",
+                project=proj,
+                target_file=file_tok,
+                prompt=norm,
+            )
+
+    # 9. Investigate bug / issue
+    if re.fullmatch(
+        r"(?:investigate|debug|diagnose|find)(?:\s+(?:this|that|the))?\s+(?:bug|issue|error|problem|crash)",
+        norm,
+        re.I,
+    ):
+        return VoiceIntent(
+            action="investigate",
+            needs_clarification=True,
+            clarification_question="Which bug or error in your project should I investigate?",
+        )
+
+    m_bug = re.fullmatch(
+        r"(?:investigate|debug|diagnose)\s+(?P<issue>.+)",
+        norm,
+        re.I,
+    )
+    if m_bug:
+        issue = m_bug.group("issue").strip()
+        proj_match = _IN_MY_PROJECT.search(issue)
+        proj = _clean_project_name(proj_match.group("proj") or "") if proj_match else None
+        file_tok = _extract_file_token(issue)
+        return VoiceIntent(
+            action="investigate",
+            project=proj,
+            target_file=file_tok,
+            prompt=norm,
+        )
+
+    # 10. Suggest improvements
+    if re.fullmatch(
+        r"(?:suggest|recommend)(?:\s+some)?\s+improvements(?:\s+(?:for|to|in)\s+(?P<target>.+))?"
+        r"|how can i improve(?:\s+(?:this|that|my|the))?(?:\s+(?P<proj>[A-Za-z0-9 _.-]{1,50}))?\s+(?:project|code|codebase)",
+        norm,
+        re.I,
+    ):
+        m_sug = re.search(
+            r"(?:for|to|in)\s+(?P<target>.+)$", norm, re.I
+        )
+        target = m_sug.group("target").strip() if m_sug else ""
+        file_tok = _extract_file_token(target) if target else None
+        proj = (
+            _clean_project_name(target)
+            if target and not file_tok and "project" in target.lower()
+            else None
+        )
+        return VoiceIntent(
+            action="suggest",
+            project=proj,
+            target_file=file_tok,
+            prompt=norm,
+        )
+
+    # 11. Read-only implementation plan
+    m_plan = re.fullmatch(
+        r"(?:make|create|write|generate)(?:\s+(?:an|a))?\s+(?:implementation\s+)?plan\s+(?:for|to)\s+(?P<goal>.+)"
+        r"|plan\s+(?:how\s+to\s+|out\s+)(?P<goal2>.+)",
+        norm,
+        re.I,
+    )
+    if m_plan:
+        goal = (m_plan.group("goal") or m_plan.group("goal2") or "").strip()
+        if goal and not _NON_CODING_CHECK.search(goal):
+            return VoiceIntent(action="plan", prompt=goal)
+
+    return None
