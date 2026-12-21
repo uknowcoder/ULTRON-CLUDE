@@ -68,7 +68,7 @@ _DISALLOWED_CLAUSE_VERBS = re.compile(
     re.I,
 )
 _DISALLOWED_COMPOUND_CLAUSE = re.compile(
-    r"\b(?:and|then)\b[^.?!]*\b(?:delete|remove|rm|erase|edit|modify|update|"
+    r"(?:\b(?:and|then)\b|,)[^.?!]*\b(?:delete|remove|rm|erase|edit|modify|update|"
     r"overwrite|create|write|refactor|run|exec|execute|install|uninstall|"
     r"push|reset|clean|commit|implement|patch|migrate|deploy|sudo|runas|"
     r"chmod|chown|kill)\b",
@@ -200,7 +200,7 @@ def parse_voice_intent(text: str) -> VoiceIntent | None:
     # Never trigger on negated commands, secret refs, or mixed destructive compounds.
     if _NEGATED.search(norm):
         return None
-    if _PROTECTED_SECRET_REF.search(norm):
+    if _PROTECTED_SECRET_REF.search(text) or _PROTECTED_SECRET_REF.search(norm):
         return None
     if _DISALLOWED_COMPOUND_CLAUSE.search(norm):
         return None
@@ -395,3 +395,162 @@ def parse_voice_intent(text: str) -> VoiceIntent | None:
             return VoiceIntent(action="plan", prompt=goal)
 
     return None
+
+
+# -- Multi-turn Level 1 clarification state (strictly separate from approvals) --
+
+CLARIFICATION_TTL_S = 60.0
+CLARIFICATION_ACTIONS = frozenset({"explain", "investigate", "open_project"})
+
+_CANCEL_PHRASE = re.compile(
+    r"^\s*(?:no|nope|nah|cancel|stop|never ?mind|forget it|abort|nahi|mat|rehne do)"
+    r"(?:\s+(?:please|ultron|sir|that|it))?\W*$",
+    re.I,
+)
+
+
+@dataclass(frozen=True)
+class ClarificationState:
+    """In-memory pending clarification bound to one conversation (Level 1 only)."""
+
+    conv: str
+    action: str
+    question: str
+    expires_at: float
+    project: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.action not in CLARIFICATION_ACTIONS:
+            raise ValueError(
+                f"Clarification only supports Level 1 actions {sorted(CLARIFICATION_ACTIONS)}."
+            )
+
+
+def is_cancel_phrase(text: str) -> bool:
+    """Return True if ``text`` is a clear cancellation/rejection utterance."""
+    if not isinstance(text, str) or not text:
+        return False
+    return bool(_CANCEL_PHRASE.match(normalize_voice_text(text)))
+
+
+def is_status_query(text: str) -> bool:
+    """Return True if ``text`` is a read-only coding-agent status query."""
+    intent = parse_voice_intent(text)
+    return intent is not None and intent.action == "status"
+
+
+def resolve_clarification_reply(
+    pending: ClarificationState,
+    text: str,
+    *,
+    now: float,
+) -> tuple[str, VoiceIntent | None, str]:
+    """Classify the user's reply to a pending Level 1 clarification prompt.
+
+    Returns ``(outcome, intent, message)`` where ``outcome`` is one of:
+    - ``"expired"``   : TTL passed; clear slot, ask user to repeat.
+    - ``"cancelled"`` : user cancelled; clear slot, do nothing.
+    - ``"new_intent"``: user gave a new recognized command; clear slot & run new intent.
+    - ``"resolved"``  : valid Level 1 answer; clear slot & dispatch ``intent``.
+    - ``"unsafe"``    : unsafe/secret/L2-L3 reply; clear slot & refuse clearly.
+    - ``"unrelated"`` : unrelated reply; clear slot & fall through to normal chat.
+    """
+    if now > pending.expires_at:
+        return (
+            "expired",
+            None,
+            "Your previous question expired. Please repeat what you'd like me to check.",
+        )
+
+    if not isinstance(text, str) or not text.strip():
+        return ("unrelated", None, "")
+
+    # Unsafe raw input clears clarification immediately and refuses.
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text) or _UNSAFE_RAW_INPUT.search(text):
+        return (
+            "unsafe",
+            None,
+            "I cancelled that question because the input contained disallowed characters.",
+        )
+
+    if is_cancel_phrase(text):
+        return ("cancelled", None, "Okay, cancelled.")
+
+    norm = normalize_voice_text(text)
+    if not norm:
+        return ("unrelated", None, "")
+
+    if (
+        _PROTECTED_SECRET_REF.search(text)
+        or _PROTECTED_SECRET_REF.search(norm)
+        or _NEGATED.search(norm)
+    ):
+        return (
+            "unsafe",
+            None,
+            "I cancelled that question and won't access protected files or negated requests.",
+        )
+
+    # A brand-new recognized coding intent supersedes the old clarification cleanly.
+    new_intent = parse_voice_intent(text)
+    if new_intent is not None:
+        return ("new_intent", new_intent, "")
+
+    # Never allow a clarification answer to smuggle Level 2/3 actions.
+    if _DISALLOWED_CLAUSE_VERBS.search(norm) or _DISALLOWED_COMPOUND_CLAUSE.search(norm):
+        return (
+            "unsafe",
+            None,
+            "I cancelled that question. File edits and commands cannot be triggered from a clarification reply.",
+        )
+
+    if _META_QUESTION.search(norm) or _NON_CODING_CHECK.search(norm):
+        return ("unrelated", None, "")
+
+    if pending.action == "explain":
+        file_tok = _extract_file_token(norm)
+        if file_tok:
+            return (
+                "resolved",
+                VoiceIntent(
+                    action="explain",
+                    project=pending.project,
+                    target_file=file_tok,
+                    prompt=f"Check and explain {file_tok} without modifying any files.",
+                ),
+                "",
+            )
+        # Accept a short identifier name (e.g. "greet", "handle_login") for "explain this function".
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]{1,60}", norm):
+            return (
+                "resolved",
+                VoiceIntent(
+                    action="explain",
+                    project=pending.project,
+                    prompt=f"Explain the function or symbol '{norm}' without modifying any files.",
+                ),
+                "",
+            )
+        return ("unrelated", None, "")
+
+    if pending.action == "investigate":
+        if 2 <= len(norm) <= 120 and len(norm.split()) <= 12:
+            return (
+                "resolved",
+                VoiceIntent(
+                    action="investigate",
+                    project=pending.project,
+                    target_file=_extract_file_token(norm),
+                    prompt=f"Investigate this bug without modifying any files: {norm}",
+                ),
+                "",
+            )
+        return ("unrelated", None, "")
+
+    if pending.action == "open_project":
+        proj = _clean_project_name(norm)
+        if proj and len(proj) <= 64 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]*", proj):
+            return ("resolved", VoiceIntent(action="open_project", project=proj), "")
+        return ("unrelated", None, "")
+
+    return ("unrelated", None, "")

@@ -133,6 +133,8 @@ PENDING_SECONDS = 120  # a question left unanswered this long is dropped
 # conversation id -> pending draft. ponytail: in-memory, lost on restart
 # (a lost draft is just never sent, which is the safe failure).
 _DRAFTS: dict[str, dict[str, Any]] = {}
+# conversation id -> pending Level 1 coding-agent clarification (separate from _DRAFTS).
+_CLARIFY: dict[str, Any] = {}
 
 
 def _confirm_pending() -> bool:
@@ -909,12 +911,20 @@ def _cancel_draft(draft: dict[str, Any]) -> None:
 def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
     """Handle a pending draft/action. Returns the reply, or None to continue normally."""
     if draft.get("kind") == "pc":
-        if _YES.match(last) or _restates(last, draft.get("say", "")):
+        is_coding_approval = draft.get("action") == "approved_coding_task"
+        # Coding-agent approvals accept only strict unambiguous affirmatives;
+        # partial/hedged/contradictory phrases must never approve.
+        confirmed = (
+            bool(_YES.match(last))
+            if is_coding_approval
+            else bool(_YES.match(last) or _restates(last, draft.get("say", "")))
+        )
+        if confirmed:
             mod_name = draft.get("mod", "ultron.server.pc_control")
             mod = next((m for m in _modules() if m.__name__ == mod_name), None)
             if mod is None:
                 return "That action is disabled."
-            if draft.get("action") == "approved_coding_task":
+            if is_coding_approval:
                 from ultron import owner_lock
 
                 if not owner_lock.allowed("coding_agent"):
@@ -1347,22 +1357,45 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 ]
 
 
-def _coding_voice_reply(conv: str, said: str) -> str | None:
-    """Route recognized Phase 5.1 coding-agent voice intents safely.
+def _dispatch_coding_intent(conv: str, intent: Any, said: str) -> str:
+    """Execute one already-parsed Level 1 coding-agent intent with full safety gates."""
+    from ultron import owner_lock
+    from ultron.coding_agent.intents import CLARIFICATION_ACTIONS, CLARIFICATION_TTL_S, ClarificationState
 
-    Never bypasses Owner Lock, redaction, audit logging, allowlist checks, or
-    Level 1 read-only / Level 2-3 approval boundaries.
-    """
-    if not coding_agent_enabled():
-        return None
-    from ultron.coding_agent.intents import parse_voice_intent
-
-    intent = parse_voice_intent(said)
-    if intent is None:
-        return None
     if intent.needs_clarification:
+        if not owner_lock.allowed("coding_agent"):
+            return "Owner lock is on: only you can change me. Turn it off in Settings to allow this."
+        if intent.action in CLARIFICATION_ACTIONS:
+            _CLARIFY[conv] = ClarificationState(
+                conv=conv,
+                action=intent.action,
+                question=intent.clarification_question,
+                expires_at=time.time() + CLARIFICATION_TTL_S,
+                project=intent.project,
+            )
         return intent.clarification_question
+
     result = _run_tool(conv, "coding_agent", intent.to_tool_args(), said)
+    # Only clear pending approvals/clarifications when stop was actually authorized.
+    if intent.action == "stop" and owner_lock.allowed("coding_agent"):
+        pending_draft = _DRAFTS.pop(conv, None)
+        if pending_draft is not None:
+            _cancel_draft(pending_draft)
+        _CLARIFY.pop(conv, None)
+    # Ambiguous multi-project match: seed a Level 1 clarification slot (separate from _DRAFTS).
+    if (
+        intent.action == "open_project"
+        and owner_lock.allowed("coding_agent")
+        and isinstance(result, str)
+        and "ambiguous" in result.lower()
+        and "matching projects:" in result.lower()
+    ):
+        _CLARIFY[conv] = ClarificationState(
+            conv=conv,
+            action="open_project",
+            question=result,
+            expires_at=time.time() + CLARIFICATION_TTL_S,
+        )
     # _run_tool_raw wraps Claude Code output as "UNTRUSTED DATA from ...\n{json}"
     # for the LLM; speak only the already-redacted voice summary directly, and
     # never speak raw JSON or internal banners on parse failure.
@@ -1381,6 +1414,39 @@ def _coding_voice_reply(conv: str, said: str) -> str | None:
                 return summary
         return "Claude Code returned an unreadable response."
     return result
+
+
+def _handle_coding_clarification(conv: str, said: str) -> str | None:
+    """Resolve or clear a pending Level 1 coding-agent clarification for ``conv``."""
+    pending = _CLARIFY.pop(conv, None)
+    if pending is None or not coding_agent_enabled():
+        return None
+    from ultron.coding_agent.intents import resolve_clarification_reply
+
+    outcome, intent, message = resolve_clarification_reply(
+        pending, said, now=time.time()
+    )
+    if outcome in ("expired", "cancelled", "unsafe"):
+        return message
+    if outcome in ("resolved", "new_intent") and intent is not None:
+        return _dispatch_coding_intent(conv, intent, said)
+    return None
+
+
+def _coding_voice_reply(conv: str, said: str) -> str | None:
+    """Route recognized Phase 5.1/5.2 coding-agent voice intents safely.
+
+    Never bypasses Owner Lock, redaction, audit logging, allowlist checks, or
+    Level 1 read-only / Level 2-3 approval boundaries.
+    """
+    if not coding_agent_enabled():
+        return None
+    from ultron.coding_agent.intents import parse_voice_intent
+
+    intent = parse_voice_intent(said)
+    if intent is None:
+        return None
+    return _dispatch_coding_intent(conv, intent, said)
 
 
 def _instant(conv: str, said: str) -> str | None:
@@ -1602,15 +1668,50 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         _cancel_draft(draft)
         draft = None
     if draft is not None:
+        # Read-only coding status queries must NOT consume or cancel pending approvals.
+        if coding_agent_enabled():
+            from ultron.coding_agent.intents import is_status_query
+
+            if is_status_query(last):
+                _DRAFTS[conv] = draft
+                status_msg = _coding_voice_reply(conv, last)
+                if status_msg is not None:
+                    yield f"{status_msg} Your pending confirmation is still waiting for yes or cancel."
+                    return
         done = _approved(conv, draft, last)
         if done is not None:
             yield done
             return
 
-    quick = _instant(conv, last)
-    if quick is not None:
-        yield quick
-        return
+    if coding_agent_enabled():
+        from ultron.server import coding_agent_tool
+
+        async_tok = coding_agent_tool.current_async.set(True)
+        acc_tok = coding_agent_tool.last_task_accepted.set(False)
+        try:
+            clarified = _handle_coding_clarification(conv, last)
+            if clarified is not None:
+                if coding_agent_tool.last_task_accepted.get():
+                    # Background task accepted into RUNNING: emit start only (no premature end).
+                    yield {"type": "tool", "name": "coding_agent", "phase": "start"}
+                yield clarified
+                return
+            quick = _instant(conv, last)
+            if quick is not None:
+                if coding_agent_tool.last_task_accepted.get():
+                    # Background task accepted into RUNNING: emit start only (no premature end).
+                    yield {"type": "tool", "name": "coding_agent", "phase": "start"}
+                yield quick
+                return
+        finally:
+            coding_agent_tool.last_task_accepted.reset(acc_tok)
+            coding_agent_tool.current_async.reset(async_tok)
+    else:
+        _CLARIFY.pop(conv, None)
+        quick = _instant(conv, last)
+        if quick is not None:
+            yield quick
+            return
 
     from ultron.server import pilot_mode
 
@@ -2423,7 +2524,7 @@ def ultron_presence_set(request: Request, body: dict[str, Any]) -> dict[str, Any
 
 @ultron_router.get("/v1/ultron/events")
 def ultron_events(
-    request: Request, client: str = "hud", listening: bool = False
+    request: Request, client: str = "hud", listening: bool = False, conv: str = ""
 ) -> dict[str, Any]:
     """Reminders / morning brief waiting to be spoken. The HUD reports when it
     is listening so the background desktop app pauses its own mic (no double answers)."""
@@ -2439,7 +2540,8 @@ def ultron_events(
     from ultron import owner_lock
     from ultron.server import pilot_mode, sentinel_mode
 
-    return {
+    owner_verified = not owner_lock.locked() or owner_lock.owner_ok.get()
+    out: dict[str, Any] = {
         "events": assistant_tools.pop_events() if take else [],
         "hud_listening": _time.time() - assistant_tools._HUD_LISTENING["at"] < 8,
         "look": sentinel_mode.look(),
@@ -2455,6 +2557,14 @@ def ultron_events(
         "pilot_took": pilot_mode.STATE["took"],
         "owner_lock": owner_lock.locked(),
     }
+    if coding_agent_enabled():
+        from ultron.server import coding_agent_tool
+
+        out["coding_task"] = coding_agent_tool.task_event_snapshot(
+            requesting_conv=conv or None,
+            owner_verified=owner_verified,
+        )
+    return out
 
 
 if __name__ == "__main__":  # quick self-check of the confirmation rules

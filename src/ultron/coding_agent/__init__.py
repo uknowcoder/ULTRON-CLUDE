@@ -39,9 +39,15 @@ from ultron.coding_agent.config import (
     load_config,
 )
 from ultron.coding_agent.intents import (
+    CLARIFICATION_ACTIONS,
+    CLARIFICATION_TTL_S,
+    ClarificationState,
     VoiceIntent,
+    is_cancel_phrase,
+    is_status_query,
     normalize_voice_text,
     parse_voice_intent,
+    resolve_clarification_reply,
 )
 from ultron.coding_agent.permissions import (
     FORBIDDEN_FLAGS,
@@ -69,6 +75,7 @@ from ultron.coding_agent.projects import (
 )
 from ultron.coding_agent.router import CodingAgentRouter, summarize_for_voice
 from ultron.coding_agent.runner import (
+    StopResult,
     TaskResult,
     TaskRunner,
     TaskState,
@@ -86,7 +93,10 @@ __all__ = [
     "ApprovalRequest",
     "ApprovalStore",
     "AuthStatus",
+    "CLARIFICATION_ACTIONS",
+    "CLARIFICATION_TTL_S",
     "CONFIG_FILE",
+    "ClarificationState",
     "DEFAULT_APPROVAL_TTL_S",
     "ClaudeAuthError",
     "ClaudeCLIError",
@@ -107,6 +117,7 @@ __all__ = [
     "ProjectManager",
     "ProjectNotFoundError",
     "READ_ONLY_TOOLS",
+    "StopResult",
     "TaskResult",
     "TaskRunner",
     "TaskState",
@@ -121,12 +132,15 @@ __all__ = [
     "check_action_allowed",
     "check_auth_status",
     "compute_action_hash",
+    "is_cancel_phrase",
     "is_restricted_path",
     "is_sensitive_filename",
+    "is_status_query",
     "load_config",
     "normalize_voice_text",
     "parse_claude_json_output",
     "parse_voice_intent",
+    "resolve_clarification_reply",
     "resolve_claude_executable",
     "summarize_for_voice",
     "validate_level_3_command",

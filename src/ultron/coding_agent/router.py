@@ -35,6 +35,7 @@ from ultron.coding_agent.permissions import (
 )
 from ultron.coding_agent.projects import ProjectError, ProjectManager
 from ultron.coding_agent.runner import (
+    StopResult,
     TaskResult,
     TaskRunner,
     TaskState,
@@ -225,35 +226,94 @@ class CodingAgentRouter:
             raw_text="\n".join(f"{p.alias}: {p.path}" for p in items),
         )
 
-    def status(self) -> TaskResult:
-        """Report the current or most recent coding task status."""
-        snap = self._runner.status()
+    def status(
+        self,
+        requesting_conv: str | None = None,
+        *,
+        include_summary: bool = True,
+    ) -> TaskResult:
+        """Report the current or most recent coding task status (owner-isolated)."""
+        snap = self._runner.status(
+            requesting_conv=requesting_conv, include_summary=include_summary
+        )
         state = snap["state"]
+        if snap.get("isolated"):
+            if state == "busy":
+                msg = "A coding task is currently running in another conversation."
+            else:
+                msg = "No coding task is currently running for this conversation."
+            return TaskResult(ok=True, state=TaskState.IDLE, summary=msg)
         if state == TaskState.RUNNING.value:
             msg = (
                 f"Claude Code is running '{snap['action']}' on "
                 f"'{snap['project']}' ({snap['elapsed_s']}s elapsed)."
             )
-        elif state == TaskState.IDLE.value:
-            msg = "No coding task is currently running."
-        else:
-            extra = f" (error: {snap['error_type']})" if snap["error_type"] else ""
-            msg = (
-                f"Last coding task '{snap['action']}' on '{snap['project']}' "
-                f"finished with state '{state}'{extra}."
+            return TaskResult(
+                ok=True,
+                state=TaskState.RUNNING,
+                summary=msg,
+                task_id=snap.get("task_id"),
             )
-        return TaskResult(ok=True, state=TaskState.COMPLETED, summary=msg)
-
-    def stop(self) -> TaskResult:
-        """Stop the currently running coding task, if any."""
-        stopped = self._runner.stop()
-        msg = (
-            "Stopping the current coding task."
-            if stopped
-            else "No coding task is currently running."
+        if state == TaskState.IDLE.value:
+            return TaskResult(
+                ok=True,
+                state=TaskState.IDLE,
+                summary="No coding task is currently running.",
+            )
+        extra = f" (error: {snap['error_type']})" if snap["error_type"] else ""
+        header = (
+            f"Last coding task '{snap['action']}' on '{snap['project']}' "
+            f"finished with state '{state}'{extra}."
         )
-        self._audit("stop", {}, msg)
-        return TaskResult(ok=True, state=TaskState.COMPLETED, summary=msg)
+        detail = redact(snap.get("summary") or "").strip()
+        if include_summary and detail:
+            spoken_detail = summarize_for_voice(detail, max_chars=700)
+            msg = f"{header} {spoken_detail}"
+        else:
+            msg = header
+        return TaskResult(
+            ok=state == TaskState.COMPLETED.value,
+            state=TaskState(state),
+            summary=msg,
+            error_type=snap.get("error_type"),
+            task_id=snap.get("task_id"),
+        )
+
+    def task_event_snapshot(
+        self,
+        requesting_conv: str | None = None,
+        *,
+        owner_verified: bool = False,
+    ) -> dict[str, Any]:
+        """Return non-sensitive task metadata for HUD polling.
+
+        Omits project aliases unless both ``owner_verified`` is True and
+        ``requesting_conv`` matches the task's owning conversation.
+        """
+        return self._runner.event_snapshot(
+            requesting_conv=requesting_conv,
+            owner_verified=owner_verified,
+        )
+
+    def stop(self, requesting_conv: str | None = None) -> TaskResult:
+        """Stop the currently running coding task, if owned by ``requesting_conv``."""
+        outcome: StopResult = self._runner.stop(requesting_conv=requesting_conv)
+        msg = outcome.message
+        self._audit(
+            "stop",
+            {"stopped": outcome.stopped, "confirmed": outcome.confirmed},
+            msg,
+        )
+        return TaskResult(
+            ok=outcome.confirmed or not outcome.stopped,
+            state=TaskState.CANCELLED if outcome.confirmed else TaskState.FAILED if outcome.stopped else TaskState.IDLE,
+            summary=msg,
+            error_type=(
+                None
+                if (outcome.confirmed or not outcome.stopped)
+                else "cancel_unconfirmed"
+            ),
+        )
 
     def execute_action(
         self,
@@ -262,6 +322,7 @@ class CodingAgentRouter:
         project: str | None = None,
         prompt: str = "",
         target_file: str | None = None,
+        conv: str | None = None,
     ) -> TaskResult:
         """Dispatch a coding agent action through strict permission & path gates."""
         key = (action or "").strip().lower()
@@ -277,25 +338,26 @@ class CodingAgentRouter:
         if key == "list_projects":
             return self.list_projects()
         if key == "status":
-            return self.status()
+            return self.status(requesting_conv=conv)
         if key == "stop":
-            return self.stop()
+            return self.stop(requesting_conv=conv)
 
         return self._run_read_only(
             key,
             project=project,
             prompt=prompt,
             target_file=target_file,
+            conv=conv or "",
         )
 
-    def _run_read_only(
+    def _prepare_read_only(
         self,
         action: str,
         *,
         project: str | None,
         prompt: str,
         target_file: str | None = None,
-    ) -> TaskResult:
+    ) -> tuple[list[str], str, Path] | TaskResult:
         task_prompts = {
             "analyze": (
                 "Analyze this project's structure, key modules, and architecture. "
@@ -346,6 +408,7 @@ class CodingAgentRouter:
                 append_system_prompt=_READ_ONLY_SYSTEM_PROMPT,
                 max_budget_usd=self._config.max_budget_usd,
             )
+            return argv, alias, project_path
         except (ClaudeCLIError, ProjectError, PermissionDeniedError) as exc:
             err_type = (
                 "permission_denied"
@@ -366,17 +429,79 @@ class CodingAgentRouter:
                 error_message=msg,
             )
 
+    def _run_read_only(
+        self,
+        action: str,
+        *,
+        project: str | None,
+        prompt: str,
+        target_file: str | None = None,
+        conv: str = "",
+    ) -> TaskResult:
+        prepared = self._prepare_read_only(
+            action, project=project, prompt=prompt, target_file=target_file
+        )
+        if isinstance(prepared, TaskResult):
+            return prepared
+        argv, alias, project_path = prepared
+        extra_kwargs: dict[str, Any] = {"owner_conv": conv} if conv else {}
         result = self._runner.run_task(
             argv,
             project_path,
             action=action,
             project_alias=alias,
             timeout_s=self._config.timeout_s,
+            **extra_kwargs,
         )
         if result.ok and result.session_id:
             self._sessions[alias] = result.session_id
         self._audit(action, {"project": alias}, result.summary)
         return result
+
+    def start_read_only_async(
+        self,
+        conv: str,
+        action: str,
+        *,
+        project: str | None = None,
+        prompt: str = "",
+        target_file: str | None = None,
+    ) -> tuple[bool, TaskResult]:
+        """Start a Level 1 read-only task in the background via ``TaskRunner``."""
+        key = (action or "").strip().lower()
+        denied = self._gate(key)
+        if denied:
+            self._audit(key, {"project": project or ""}, denied.summary)
+            return False, denied
+        if key not in ("analyze", "explain", "investigate", "suggest", "plan"):
+            return False, self.execute_action(
+                key, project=project, prompt=prompt, target_file=target_file, conv=conv
+            )
+
+        prepared = self._prepare_read_only(
+            key, project=project, prompt=prompt, target_file=target_file
+        )
+        if isinstance(prepared, TaskResult):
+            return False, prepared
+        argv, alias, project_path = prepared
+
+        def _done(res: TaskResult) -> None:
+            if res.ok and res.session_id:
+                self._sessions[alias] = res.session_id
+            self._audit(key, {"project": alias}, res.summary)
+
+        accepted, immediate = self._runner.start_background(
+            argv,
+            project_path,
+            action=key,
+            project_alias=alias,
+            timeout_s=self._config.timeout_s,
+            owner_conv=conv,
+            on_complete=_done,
+        )
+        if accepted:
+            self._audit(f"start_async:{key}", {"project": alias}, "started")
+        return accepted, immediate
 
     def propose_action(
         self,

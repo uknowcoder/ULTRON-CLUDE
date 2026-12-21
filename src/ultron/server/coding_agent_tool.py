@@ -35,6 +35,10 @@ _UNTRUSTED_ACTIONS = frozenset(
 
 # Set by ultron_brain._run_tool_raw() so approvals bind to the exact conversation.
 current_conv: ContextVar[str] = ContextVar("coding_agent_conv", default="")
+# When True (set only by voice fast-path), long Level 1 tasks run in background.
+current_async: ContextVar[bool] = ContextVar("coding_agent_async", default=False)
+# Set to True by run() ONLY when TaskRunner accepted a background task into RUNNING.
+last_task_accepted: ContextVar[bool] = ContextVar("coding_agent_accepted", default=False)
 
 TOOLS = [
     {
@@ -115,7 +119,7 @@ def set_router_for_tests(router: CodingAgentRouter | None) -> None:
 
 
 def _format_result(action: str, result: TaskResult) -> str | dict[str, Any]:
-    if action in _UNTRUSTED_ACTIONS and result.ok:
+    if action in _UNTRUSTED_ACTIONS and result.ok and result.state.value == "completed":
         voice_summary = summarize_for_voice(result.summary)
         return {
             "untrusted": "Claude Code output",
@@ -165,9 +169,9 @@ def run(name: str, args: dict[str, Any], said: str = "") -> str | dict[str, Any]
     except ConfigError as exc:
         return redact(f"Coding agent configuration error: {exc}")
 
+    conv = current_conv.get().strip()
     level = ACTION_LEVELS.get(action)
     if level in (PermissionLevel.MODIFY_FILES, PermissionLevel.SENSITIVE_OPS):
-        conv = current_conv.get().strip()
         if not conv:
             return (
                 "Coding agent approval requires an explicitly bound conversation ID "
@@ -198,13 +202,47 @@ def run(name: str, args: dict[str, Any], said: str = "") -> str | dict[str, Any]
             },
         }
 
+    if current_async.get() and action in _UNTRUSTED_ACTIONS:
+        accepted, result = router.start_read_only_async(
+            conv,
+            action,
+            project=project,
+            prompt=prompt,
+            target_file=target_file,
+        )
+        last_task_accepted.set(accepted)
+        return redact(result.summary)
+
     result = router.execute_action(
         action,
         project=project,
         prompt=prompt,
         target_file=target_file,
+        conv=conv or None,
     )
     return _format_result(action, result)
+
+
+def task_event_snapshot(
+    requesting_conv: str | None = None,
+    *,
+    owner_verified: bool = False,
+) -> dict[str, Any]:
+    """Return non-sensitive metadata for HUD polling (project omitted unless scoped)."""
+    try:
+        return get_router().task_event_snapshot(
+            requesting_conv=requesting_conv,
+            owner_verified=owner_verified,
+        )
+    except ConfigError:
+        return {
+            "state": "idle",
+            "task_id": None,
+            "action": "",
+            "elapsed_s": 0.0,
+            "error_type": None,
+            "finished_at": 0.0,
+        }
 
 
 def execute(action: str, args: dict[str, Any]) -> str:
