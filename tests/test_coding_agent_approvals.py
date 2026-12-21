@@ -267,6 +267,14 @@ class TestPermissionsAndCLI(_Phase4Base):
             "*",
             "Bash(*)",
             "Bash(git *)",
+            "git show HEAD:.env",
+            "git show HEAD:.env.local",
+            "git show HEAD~1:src/.env.prod",
+            "git show main:cloud-keys.env",
+            "git show origin/main:keys/owner.key",
+            "git show abc1234:id_rsa",
+            "git show HEAD:.git/config",
+            "git show HEAD:../secret.txt",
             "git status && whoami",
             "pytest -q; dir",
             "echo $(whoami)",
@@ -318,15 +326,49 @@ class TestPermissionsAndCLI(_Phase4Base):
             "src/../other.py",
             "/etc/passwd",
             r"C:\Windows\win.ini",
+            "C:app.py",
+            "app.py:hidden_stream",
+            "src/app.py::$DATA",
+            "src/app.py\x00.txt",
+            "src/app\n.py",
+            "src/app\t.py",
             "app*.py",
             "app.py,other.py",
             "Edit(other.py)",
             ".env",
+            ".env.local",
             "cloud-keys.env",
             "owner.key",
+            ".git/config",
+            "src/.git/HEAD",
+            "src/.GIT/config",
+            "CON",
+            "prn",
+            "AUX.txt",
+            "src/NUL.py",
+            "com1",
+            "src/COM9.log",
+            "lpt1.txt",
+            "src/LpT9",
+            "app.py.",
+            "app.py ",
+            " app.py",
+            "src./app.py",
+            "src /app.py",
+            "src/sub/app.py.",
         ):
-            with self.assertRaises(PermissionDeniedError, msg=bad):
+            with self.assertRaises(PermissionDeniedError, msg=repr(bad)):
                 validate_target_file_spec(bad)
+
+        # Safe legitimate git show ref:path remains allowed.
+        self.assertEqual(
+            validate_level_3_command("git show HEAD:src/app.py"),
+            "git show HEAD:src/app.py",
+        )
+        self.assertEqual(
+            validate_level_3_command("git show HEAD:README.md"),
+            "git show HEAD:README.md",
+        )
 
     def test_build_approved_argv_scopes_tools_strictly(self) -> None:
         argv2 = build_approved_argv(

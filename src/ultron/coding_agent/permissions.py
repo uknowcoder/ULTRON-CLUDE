@@ -356,6 +356,16 @@ _UNITTEST_VALUE_FLAGS = frozenset({"-s", "-p", "-t"})
 _RUFF_SAFE_FLAGS = frozenset({"--output-format=concise", "--output-format=full", "--statistics", "--diff"})
 _MYPY_SAFE_FLAGS = frozenset({"--strict", "--no-error-summary", "--show-error-codes"})
 _GLOB_OR_PATTERN_CHARS = re.compile(r"[,(){}\[\]*?]")
+_WIN_RESERVED_NAMES: frozenset[str] = frozenset(
+    {
+        "con",
+        "prn",
+        "aux",
+        "nul",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
 
 
 def _is_safe_relative_arg_path(token: str) -> bool:
@@ -447,10 +457,26 @@ def _validate_git_args(args: list[str]) -> None:
             if not re.fullmatch(r"[A-Za-z0-9_./:~@-]+", tok) or ".." in tok.split("/"):
                 if not re.fullmatch(r"HEAD(?:~\d+)?|main|origin/main|[0-9a-f]{7,40}", tok):
                     raise PermissionDeniedError(f"Unsafe git argument: '{tok}'.")
-            if is_sensitive_filename(tok):
-                raise PermissionDeniedError(
-                    f"Sensitive file '{tok}' is blocked in git arguments."
-                )
+            # Inspect the path portion separately for ref:path arguments (e.g. HEAD:.env.local).
+            candidates = [tok]
+            if ":" in tok:
+                git_path = tok.rsplit(":", 1)[1]
+                if git_path:
+                    candidates.append(git_path)
+                    git_parts = [p for p in git_path.replace("\\", "/").split("/") if p]
+                    if ".." in git_parts:
+                        raise PermissionDeniedError(
+                            f"Traversal in git path argument is blocked: '{tok}'."
+                        )
+                    if any(p.lower() == ".git" for p in git_parts):
+                        raise PermissionDeniedError(
+                            f"Access to '.git' internals is blocked: '{tok}'."
+                        )
+            for cand in candidates:
+                if is_sensitive_filename(cand):
+                    raise PermissionDeniedError(
+                        f"Sensitive file '{cand}' is blocked in git arguments."
+                    )
 
 
 def _validate_unittest_args(args: list[str]) -> None:
@@ -566,25 +592,66 @@ def validate_target_file_spec(target_file: str) -> str:
     """Validate a relative target-file path for Claude Code ``Edit()``/``Write()`` rules.
 
     Returns a normalized POSIX relative path (e.g. ``src/app.py``). Rejects empty
-    paths, absolute paths, drive letters, ``..`` traversal, glob/pattern chars,
+    paths, control/NUL characters, NTFS ADS (``:`` anywhere), absolute paths,
+    ``..`` traversal, ``.git`` segments, Windows reserved device names (with or
+    without extensions), trailing dots/spaces in any segment, glob/pattern chars,
     and sensitive credential filenames.
     """
-    cleaned = (target_file or "").strip()
-    if not cleaned:
+    if not isinstance(target_file, str) or not target_file or not target_file.strip():
         raise PermissionDeniedError(
             "Level 2 file modifications require an explicit authorized target_file."
         )
-    if _GLOB_OR_PATTERN_CHARS.search(cleaned):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in target_file):
+        raise PermissionDeniedError(
+            "target_file cannot contain NUL bytes or control characters."
+        )
+    if target_file != target_file.strip():
+        raise PermissionDeniedError(
+            "target_file cannot have leading or trailing whitespace."
+        )
+    if ":" in target_file:
+        raise PermissionDeniedError(
+            "target_file cannot contain ':' (drive letters and NTFS streams are blocked)."
+        )
+    if _GLOB_OR_PATTERN_CHARS.search(target_file):
         raise PermissionDeniedError(
             "target_file cannot contain glob, comma, or pattern characters."
         )
-    if cleaned.startswith("/") or cleaned.startswith("\\") or _DRIVE_LETTER.match(cleaned):
-        raise PermissionDeniedError("target_file must be a relative path inside the project.")
-    posix = cleaned.replace("\\", "/")
-    parts = [p for p in posix.split("/") if p and p != "."]
-    if not parts or ".." in parts:
+    if target_file.startswith("/") or target_file.startswith("\\"):
         raise PermissionDeniedError(
-            "target_file cannot be empty or contain '..' traversal segments."
+            "target_file must be a relative path inside the project."
+        )
+
+    posix = target_file.replace("\\", "/")
+    raw_segments = posix.split("/")
+    parts: list[str] = []
+    for seg in raw_segments:
+        if seg == "":
+            continue
+        if seg == ".":
+            continue
+        if seg == "..":
+            raise PermissionDeniedError(
+                "target_file cannot contain '..' traversal segments."
+            )
+        if seg.endswith(" ") or seg.endswith("."):
+            raise PermissionDeniedError(
+                f"target_file segment '{seg}' cannot end with a dot or space."
+            )
+        if seg.lower() == ".git":
+            raise PermissionDeniedError(
+                "Modifying '.git' internals is strictly blocked."
+            )
+        stem = seg.split(".", 1)[0].rstrip(" ").lower()
+        if stem in _WIN_RESERVED_NAMES:
+            raise PermissionDeniedError(
+                f"Windows reserved device name '{seg}' is not allowed in target_file."
+            )
+        parts.append(seg)
+
+    if not parts:
+        raise PermissionDeniedError(
+            "Level 2 file modifications require an explicit authorized target_file."
         )
     rel = "/".join(parts)
     if is_sensitive_filename(rel):
