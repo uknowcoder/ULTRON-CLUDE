@@ -167,7 +167,12 @@ def run(name: str, args: dict[str, Any], said: str = "") -> str | dict[str, Any]
 
     level = ACTION_LEVELS.get(action)
     if level in (PermissionLevel.MODIFY_FILES, PermissionLevel.SENSITIVE_OPS):
-        conv = current_conv.get().strip() or "default"
+        conv = current_conv.get().strip()
+        if not conv:
+            return (
+                "Coding agent approval requires an explicitly bound conversation ID "
+                "(direct calls without conversation context are blocked)."
+            )
         req, res = router.propose_action(
             conv,
             action,

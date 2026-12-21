@@ -735,7 +735,11 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                     json.dumps(result["data"], ensure_ascii=False, default=str),
                 )
             if isinstance(result, dict) and "confirm" in result:
-                # Risky PC action: hold it; plain code runs it only after a yes.
+                # Risky PC/coding action: revoke any superseded draft first so
+                # stale approvals cannot linger in memory.
+                prev_draft = _DRAFTS.get(conv)
+                if prev_draft is not None:
+                    _cancel_draft(prev_draft)
                 _DRAFTS[conv] = {
                     "ts": time.time(),
                     "kind": "pc",
@@ -785,6 +789,9 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
                     "No real email address was given (placeholder or missing). Do not guess: "
                     "ask the user who it should go to, or use 'me' if they mean themself."
                 )
+            prev_draft = _DRAFTS.get(conv)
+            if prev_draft is not None:
+                _cancel_draft(prev_draft)
             _DRAFTS[conv] = {
                 "ts": time.time(),
                 "to": to,

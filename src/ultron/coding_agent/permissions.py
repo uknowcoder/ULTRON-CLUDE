@@ -313,44 +313,285 @@ def assert_safe_argv(argv: Iterable[str]) -> None:
                 )
 
 
-_DANGEROUS_COMMAND_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"[;&|`<>]|\$\(|\r|\n"),
-        "Shell chaining, piping, redirection, and subshells are not permitted.",
-    ),
-    (
-        re.compile(
-            r"\b(rm\s+-[a-z]*[rf]|rmdir\s+/s|del\s+/[sqf]|format\b|diskpart\b|"
-            r"reg\s+(add|delete|import)|netsh\b|schtasks\b|icacls\b|takeown\b|"
-            r"runas\b|sudo\b|invoke-expression\b|\biex\b|encodedcommand|"
-            r"shutdown\b|restart-computer\b)\b|(?<!\S)-enc(?:odedcommand)?\b",
-            re.I,
-        ),
-        "Destructive, privilege-escalation, or obfuscated commands are blocked.",
-    ),
-    (
-        re.compile(
-            r"\b(cloud-keys\.env|owner\.key|\.omniroute|\.ssh|\.claude|id_rsa|id_ed25519)\b",
-            re.I,
-        ),
-        "Commands referencing protected credential or config paths are blocked.",
-    ),
+_FORBIDDEN_CMD_CHARS = re.compile(r"[;&|`<>(){}\[\]*?~#^!,'\"\\\r\n\x00$%]")
+_DRIVE_LETTER = re.compile(r"^[A-Za-z]:")
+
+# Strict allowlist of executables and their permitted subcommands/flags.
+# Unknown executables, shell wrappers, interpreters (except `python -m unittest`),
+# network tools, and package installers fail closed by default.
+_GIT_READ_ONLY_SUBCOMMANDS = frozenset(
+    {"status", "diff", "log", "show", "rev-parse", "ls-files", "grep"}
 )
+_GIT_SAFE_BRANCH_FLAGS = frozenset(
+    {"--list", "-l", "--show-current", "-v", "-vv", "-a", "--all", "-r", "--remotes"}
+)
+_GIT_SAFE_TAG_FLAGS = frozenset({"--list", "-l"})
+_GIT_DANGEROUS_FLAGS = re.compile(
+    r"^(--force|-f|--delete|-d|-D|--move|-m|-M|--hard|--global|--system|--local|"
+    r"--config-env|--exec-path|--git-dir|--work-tree|--upload-pack|--receive-pack|"
+    r"--output|--ext-diff|--textconv|--format=.*)",
+    re.I,
+)
+_PYTEST_SAFE_EXACT_FLAGS = frozenset(
+    {
+        "-q",
+        "-v",
+        "-vv",
+        "-x",
+        "-s",
+        "--co",
+        "--collect-only",
+        "--no-header",
+        "--strict-markers",
+        "--lf",
+        "--last-failed",
+        "--ff",
+        "--failed-first",
+    }
+)
+_PYTEST_SAFE_PREFIX_FLAGS = ("--tb=", "--maxfail=")
+_PYTEST_VALUE_FLAGS = frozenset({"-k", "-m"})
+_UNITTEST_SAFE_EXACT_FLAGS = frozenset({"-v", "-q", "-f", "--verbose", "--failfast"})
+_UNITTEST_VALUE_FLAGS = frozenset({"-s", "-p", "-t"})
+_RUFF_SAFE_FLAGS = frozenset({"--output-format=concise", "--output-format=full", "--statistics", "--diff"})
+_MYPY_SAFE_FLAGS = frozenset({"--strict", "--no-error-summary", "--show-error-codes"})
+_GLOB_OR_PATTERN_CHARS = re.compile(r"[,(){}\[\]*?]")
+
+
+def _is_safe_relative_arg_path(token: str) -> bool:
+    """Validate that a CLI path argument is a safe, non-sensitive relative path."""
+    if not token or token.startswith("-") or token.startswith("/") or token.startswith("\\"):
+        return False
+    if _DRIVE_LETTER.match(token):
+        return False
+    if ".." in token.replace("\\", "/").split("/"):
+        return False
+    if is_sensitive_filename(token):
+        return False
+    return True
+
+
+def _validate_pytest_args(args: list[str]) -> None:
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok in _PYTEST_SAFE_EXACT_FLAGS or tok.startswith(_PYTEST_SAFE_PREFIX_FLAGS):
+            i += 1
+            continue
+        if tok in _PYTEST_VALUE_FLAGS:
+            if i + 1 >= len(args) or not args[i + 1] or args[i + 1].startswith("-"):
+                raise PermissionDeniedError(f"Invalid argument for pytest flag '{tok}'.")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", args[i + 1]):
+                raise PermissionDeniedError(
+                    f"Unsafe expression in pytest flag '{tok}': '{args[i + 1]}'."
+                )
+            i += 2
+            continue
+        if tok.startswith("-"):
+            raise PermissionDeniedError(f"pytest flag '{tok}' is not in the allowlist.")
+        if not _is_safe_relative_arg_path(tok):
+            raise PermissionDeniedError(f"Unsafe pytest path argument: '{tok}'.")
+        i += 1
+
+
+def _validate_git_args(args: list[str]) -> None:
+    if not args:
+        raise PermissionDeniedError("git requires an allowlisted read-only subcommand.")
+    sub = args[0].lower()
+    rest = args[1:]
+    if sub.startswith("-"):
+        raise PermissionDeniedError("Global git flags before subcommand are not allowed.")
+    if sub == "branch":
+        for tok in rest:
+            if tok not in _GIT_SAFE_BRANCH_FLAGS:
+                raise PermissionDeniedError(
+                    f"git branch argument '{tok}' is not allowlisted (read-only only)."
+                )
+        return
+    if sub == "tag":
+        for tok in rest:
+            if tok not in _GIT_SAFE_TAG_FLAGS:
+                raise PermissionDeniedError(
+                    f"git tag argument '{tok}' is not allowlisted (read-only only)."
+                )
+        return
+    if sub not in _GIT_READ_ONLY_SUBCOMMANDS:
+        raise PermissionDeniedError(
+            f"git subcommand '{sub}' is not in the read-only allowlist."
+        )
+    for tok in rest:
+        if _GIT_DANGEROUS_FLAGS.match(tok):
+            raise PermissionDeniedError(f"git flag '{tok}' is not allowed.")
+        if tok.startswith("--"):
+            if tok not in (
+                "--stat",
+                "--short",
+                "--oneline",
+                "--decorate",
+                "--name-only",
+                "--name-status",
+                "--cached",
+                "--staged",
+                "--check",
+                "--abbrev-ref",
+                "--graph",
+                "--all",
+                "--no-pager",
+                "--porcelain",
+            ) and not re.fullmatch(r"--max-count=\d+|-n\d+", tok):
+                raise PermissionDeniedError(f"git flag '{tok}' is not allowlisted.")
+        elif tok.startswith("-"):
+            if not re.fullmatch(r"-[n]\d*|-s|-b|-p|-u|--", tok):
+                raise PermissionDeniedError(f"git flag '{tok}' is not allowlisted.")
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9_./:~@-]+", tok) or ".." in tok.split("/"):
+                if not re.fullmatch(r"HEAD(?:~\d+)?|main|origin/main|[0-9a-f]{7,40}", tok):
+                    raise PermissionDeniedError(f"Unsafe git argument: '{tok}'.")
+            if is_sensitive_filename(tok):
+                raise PermissionDeniedError(
+                    f"Sensitive file '{tok}' is blocked in git arguments."
+                )
+
+
+def _validate_unittest_args(args: list[str]) -> None:
+    if len(args) < 2 or args[0] != "-m" or args[1] != "unittest":
+        raise PermissionDeniedError(
+            "Only 'python -m unittest' is allowlisted for python execution."
+        )
+    i = 2
+    while i < len(args):
+        tok = args[i]
+        if tok == "discover" and i == 2:
+            i += 1
+            continue
+        if tok in _UNITTEST_SAFE_EXACT_FLAGS:
+            i += 1
+            continue
+        if tok in _UNITTEST_VALUE_FLAGS:
+            if i + 1 >= len(args) or not args[i + 1]:
+                raise PermissionDeniedError(f"Missing value for unittest flag '{tok}'.")
+            val = args[i + 1]
+            if not _is_safe_relative_arg_path(val) and not re.fullmatch(
+                r"[A-Za-z0-9_.-]+", val
+            ):
+                raise PermissionDeniedError(f"Unsafe unittest value: '{val}'.")
+            i += 2
+            continue
+        if tok.startswith("-"):
+            raise PermissionDeniedError(f"unittest flag '{tok}' is not allowlisted.")
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", tok) or ".." in tok.split("/"):
+            raise PermissionDeniedError(f"Unsafe unittest target: '{tok}'.")
+        i += 1
+
+
+def _validate_ruff_args(args: list[str]) -> None:
+    if not args:
+        raise PermissionDeniedError("ruff requires 'check' or 'format --check'.")
+    sub = args[0].lower()
+    if sub == "check":
+        rest = args[1:]
+    elif sub == "format" and "--check" in args[1:]:
+        rest = [t for t in args[1:] if t != "--check"]
+    else:
+        raise PermissionDeniedError(
+            "Only 'ruff check' and 'ruff format --check' are allowlisted."
+        )
+    for tok in rest:
+        if tok.startswith("-"):
+            if tok not in _RUFF_SAFE_FLAGS:
+                raise PermissionDeniedError(f"ruff flag '{tok}' is not allowlisted.")
+        elif not _is_safe_relative_arg_path(tok):
+            raise PermissionDeniedError(f"Unsafe ruff path argument: '{tok}'.")
+
+
+def _validate_mypy_args(args: list[str]) -> None:
+    for tok in args:
+        if tok.startswith("-"):
+            if tok not in _MYPY_SAFE_FLAGS:
+                raise PermissionDeniedError(f"mypy flag '{tok}' is not allowlisted.")
+        elif not _is_safe_relative_arg_path(tok):
+            raise PermissionDeniedError(f"Unsafe mypy path argument: '{tok}'.")
 
 
 def validate_level_3_command(command: str) -> str:
-    """Validate a single exact Level 3 command before approval or execution."""
+    """Validate one exact Level 3 command using a strict structural allowlist.
+
+    Rejects shell metacharacters, quoting/escaping tricks, environment variable
+    expansion, wildcards, commas, shell wrappers, destructive/network/package
+    commands, and any executable or flag not explicitly allowlisted.
+    """
     cleaned = (command or "").strip()
     if not cleaned:
         raise PermissionDeniedError("Level 3 action requires an exact command.")
     if len(cleaned) > 240:
         raise PermissionDeniedError("Level 3 command is too long (max 240 chars).")
-    if cleaned in ("*", "Bash(*)") or "(*)" in cleaned:
-        raise PermissionDeniedError("Wildcard command allowlists are strictly blocked.")
-    for pat, message in _DANGEROUS_COMMAND_PATTERNS:
-        if pat.search(cleaned):
-            raise PermissionDeniedError(message)
-    return cleaned
+    if _FORBIDDEN_CMD_CHARS.search(cleaned):
+        raise PermissionDeniedError(
+            "Command contains disallowed metacharacters, quotes, expansions, "
+            "wildcards, or escaping."
+        )
+    tokens = cleaned.split()
+    if not tokens:
+        raise PermissionDeniedError("Level 3 action requires an exact command.")
+
+    exe = tokens[0].lower()
+    args = tokens[1:]
+    # Reject paths/wrappers masquerading as executables (e.g. C:\...\cmd.exe or ./rm).
+    if "/" in exe or ":" in exe:
+        raise PermissionDeniedError(
+            f"Executable paths are not allowed in Level 3 commands: '{tokens[0]}'."
+        )
+    if exe.endswith(".exe"):
+        exe = exe[:-4]
+
+    if exe == "pytest":
+        _validate_pytest_args(args)
+    elif exe == "git":
+        _validate_git_args(args)
+    elif exe in ("python", "python3"):
+        _validate_unittest_args(args)
+    elif exe == "ruff":
+        _validate_ruff_args(args)
+    elif exe == "mypy":
+        _validate_mypy_args(args)
+    else:
+        raise PermissionDeniedError(
+            f"Command '{tokens[0]}' is not in the strict Level 3 allowlist."
+        )
+
+    return " ".join(tokens)
+
+
+def validate_target_file_spec(target_file: str) -> str:
+    """Validate a relative target-file path for Claude Code ``Edit()``/``Write()`` rules.
+
+    Returns a normalized POSIX relative path (e.g. ``src/app.py``). Rejects empty
+    paths, absolute paths, drive letters, ``..`` traversal, glob/pattern chars,
+    and sensitive credential filenames.
+    """
+    cleaned = (target_file or "").strip()
+    if not cleaned:
+        raise PermissionDeniedError(
+            "Level 2 file modifications require an explicit authorized target_file."
+        )
+    if _GLOB_OR_PATTERN_CHARS.search(cleaned):
+        raise PermissionDeniedError(
+            "target_file cannot contain glob, comma, or pattern characters."
+        )
+    if cleaned.startswith("/") or cleaned.startswith("\\") or _DRIVE_LETTER.match(cleaned):
+        raise PermissionDeniedError("target_file must be a relative path inside the project.")
+    posix = cleaned.replace("\\", "/")
+    parts = [p for p in posix.split("/") if p and p != "."]
+    if not parts or ".." in parts:
+        raise PermissionDeniedError(
+            "target_file cannot be empty or contain '..' traversal segments."
+        )
+    rel = "/".join(parts)
+    if is_sensitive_filename(rel):
+        raise PermissionDeniedError(
+            f"Modifying sensitive file '{parts[-1]}' is strictly blocked."
+        )
+    return rel
 
 
 def validate_prompt_safety(prompt: str) -> None:

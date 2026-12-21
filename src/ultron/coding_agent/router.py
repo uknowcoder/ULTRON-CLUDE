@@ -31,6 +31,7 @@ from ultron.coding_agent.permissions import (
     check_action_allowed,
     validate_level_3_command,
     validate_prompt_safety,
+    validate_target_file_spec,
 )
 from ultron.coding_agent.projects import ProjectError, ProjectManager
 from ultron.coding_agent.runner import (
@@ -437,11 +438,20 @@ class CodingAgentRouter:
             validate_prompt_safety(task_prompt)
             alias, project_path = self._projects.resolve_project(project)
             safe_rel_file: str | None = None
-            if target_file:
+            if decision.level == PermissionLevel.MODIFY_FILES:
+                # Level 2 MUST specify an explicit, safe target file enforced at
+                # Claude Code's native --allowedTools boundary.
+                rel_spec = validate_target_file_spec(target_file or "")
                 safe_abs = self._projects.validate_file_within_project(
-                    target_file, project_path
+                    rel_spec, project_path
                 )
-                safe_rel_file = str(safe_abs.relative_to(project_path))
+                safe_rel_file = safe_abs.relative_to(project_path).as_posix()
+            elif target_file:
+                rel_spec = validate_target_file_spec(target_file)
+                safe_abs = self._projects.validate_file_within_project(
+                    rel_spec, project_path
+                )
+                safe_rel_file = safe_abs.relative_to(project_path).as_posix()
             cmd_allowlist: tuple[str, ...] = ()
             if decision.level == PermissionLevel.SENSITIVE_OPS:
                 cmd_allowlist = (validate_level_3_command(command or ""),)
@@ -549,11 +559,24 @@ class CodingAgentRouter:
                     "Project directory changed since approval was granted."
                 )
             full_prompt = req.prompt
-            if req.target_file:
+            validated_rel_file: str | None = None
+            if req.level == PermissionLevel.MODIFY_FILES:
+                rel_spec = validate_target_file_spec(req.target_file or "")
                 safe_abs = self._projects.validate_file_within_project(
-                    req.target_file, resolved_path
+                    rel_spec, resolved_path
                 )
-                full_prompt = f"{full_prompt}\nTarget file: {safe_abs.relative_to(resolved_path)}"
+                validated_rel_file = safe_abs.relative_to(resolved_path).as_posix()
+                full_prompt = f"{full_prompt}\nTarget file: {validated_rel_file}"
+            elif req.target_file:
+                rel_spec = validate_target_file_spec(req.target_file)
+                safe_abs = self._projects.validate_file_within_project(
+                    rel_spec, resolved_path
+                )
+                validated_rel_file = safe_abs.relative_to(resolved_path).as_posix()
+                full_prompt = f"{full_prompt}\nTarget file: {validated_rel_file}"
+            revalidated_cmds = tuple(
+                validate_level_3_command(c) for c in req.command_allowlist
+            )
             exe = resolve_claude_executable(self._config.claude_path)
             auth = check_auth_status(exe, env=build_sanitized_env())
             if not auth.logged_in:
@@ -570,7 +593,8 @@ class CodingAgentRouter:
                 exe,
                 full_prompt,
                 level=req.level,
-                command_allowlist=req.command_allowlist,
+                target_file=validated_rel_file,
+                command_allowlist=revalidated_cmds,
                 session_id=session_id,
                 resume=existing_sid is not None,
                 append_system_prompt=_APPROVED_SYSTEM_PROMPT,

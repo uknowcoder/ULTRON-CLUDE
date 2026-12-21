@@ -28,6 +28,7 @@ from ultron.coding_agent.permissions import (
     assert_safe_argv,
     validate_level_3_command,
     validate_prompt_safety,
+    validate_target_file_spec,
 )
 
 _NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -233,6 +234,7 @@ def build_approved_argv(
     prompt: str,
     *,
     level: PermissionLevel,
+    target_file: str | None = None,
     command_allowlist: tuple[str, ...] = (),
     session_id: str | None = None,
     resume: bool = False,
@@ -241,10 +243,12 @@ def build_approved_argv(
 ) -> list[str]:
     """Construct a scoped Claude Code CLI argv for an explicitly approved task.
 
-    - Level 2 (``MODIFY_FILES``): ``--restricted --permission-mode acceptEdits``
-      with ``Read,Grep,Glob,Edit,Write`` only (no Bash/PowerShell/WebFetch).
+    - Level 2 (``MODIFY_FILES``): ``--restricted --permission-mode dontAsk``
+      with ``--allowedTools Read Grep Glob Edit(<target>) Write(<target>)`` so
+      Claude Code's own permission boundary enforces the single approved file
+      (no Bash/PowerShell/WebFetch, and edits to any other file are auto-denied).
     - Level 3 (``SENSITIVE_OPS``): ``--restricted --permission-mode dontAsk``
-      with ``--allowedTools`` strictly limited to validated exact commands.
+      with ``--allowedTools`` strictly limited to allowlisted exact commands.
     - Level 1 / Level 4: rejected here (use ``build_read_only_argv`` for Level 1).
     """
     validate_prompt_safety(prompt)
@@ -254,6 +258,7 @@ def build_approved_argv(
         raise ClaudeInvocationError("max_budget_usd must be > 0 and <= 50.")
 
     if level == PermissionLevel.MODIFY_FILES:
+        rel_target = validate_target_file_spec(target_file or "")
         argv: list[str] = [
             str(claude_exe),
             "-p",
@@ -262,11 +267,17 @@ def build_approved_argv(
             "json",
             "--restricted",
             "--permission-mode",
-            "acceptEdits",
+            "dontAsk",
             "--permission-prompts",
             "none",
             "--tools",
             LEVEL_2_TOOLS,
+            "--allowedTools",
+            "Read",
+            "Grep",
+            "Glob",
+            f"Edit({rel_target})",
+            f"Write({rel_target})",
             "--strict-mcp-config",
         ]
     elif level == PermissionLevel.SENSITIVE_OPS:

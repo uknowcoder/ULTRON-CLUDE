@@ -51,6 +51,7 @@ from ultron.coding_agent.permissions import (
     is_restricted_path,
     is_sensitive_filename,
     validate_level_3_command,
+    validate_target_file_spec,
 )
 from ultron.coding_agent.projects import (
     AmbiguousProjectError,
@@ -121,4 +122,5 @@ __all__ = [
     "resolve_claude_executable",
     "summarize_for_voice",
     "validate_level_3_command",
+    "validate_target_file_spec",
 ]
