@@ -131,3 +131,20 @@ learning.db
 minion_logs/
 *.oj-debug.json
 oj-debug.*.json
+
+# Additional local secrets, runtime data, and machine-specific files
+@AutomationLog.txt
+*.env
+!*.env.example
+!**/.env.example
+cloud-keys.env
+owner.key
+*.pem
+*.key
+*.p12
+*.pfx
+*.kdbx
+*.db-wal
+*.db-shm
+.omniroute/
+coding_agent.json

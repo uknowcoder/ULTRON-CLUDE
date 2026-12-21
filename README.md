@@ -1,5 +1,9 @@
 <div align="center">
 
+<!-- Repository: ULTRON-CLUDE (preserving initial remote README commit 6cbf974) -->
+<h1>ULTRON-CLUDE</h1>
+<p><sub>Based on <a href="https://github.com/codeWithNitish01/OpenUltron">OpenUltron</a> (Apache 2.0) — extended with safe, voice-controlled Claude Code integration.</sub></p>
+
 <img src="assets/ultron-banner.png" alt="Open Ultron: the glowing red neural orb next to the word ULTRON" width="820">
 
 # Talk to your PC. It answers. Then it does the work.
