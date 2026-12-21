@@ -21,8 +21,12 @@ from pathlib import Path
 
 from ultron.coding_agent.config import DEFAULT_CLAUDE_PATH
 from ultron.coding_agent.permissions import (
+    LEVEL_2_TOOLS,
+    LEVEL_3_BASE_TOOLS,
     READ_ONLY_TOOLS,
+    PermissionLevel,
     assert_safe_argv,
+    validate_level_3_command,
     validate_prompt_safety,
 )
 
@@ -209,6 +213,92 @@ def build_read_only_argv(
         READ_ONLY_TOOLS,
         "--strict-mcp-config",
     ]
+    if session_id:
+        sid = _validate_uuid(session_id)
+        if resume:
+            argv.extend(["--resume", sid])
+        else:
+            argv.extend(["--session-id", sid])
+    if append_system_prompt and append_system_prompt.strip():
+        argv.extend(["--append-system-prompt", append_system_prompt.strip()])
+    if max_budget_usd is not None:
+        argv.extend(["--max-budget-usd", f"{max_budget_usd:.2f}"])
+
+    assert_safe_argv(argv)
+    return argv
+
+
+def build_approved_argv(
+    claude_exe: Path,
+    prompt: str,
+    *,
+    level: PermissionLevel,
+    command_allowlist: tuple[str, ...] = (),
+    session_id: str | None = None,
+    resume: bool = False,
+    append_system_prompt: str = "",
+    max_budget_usd: float | None = None,
+) -> list[str]:
+    """Construct a scoped Claude Code CLI argv for an explicitly approved task.
+
+    - Level 2 (``MODIFY_FILES``): ``--restricted --permission-mode acceptEdits``
+      with ``Read,Grep,Glob,Edit,Write`` only (no Bash/PowerShell/WebFetch).
+    - Level 3 (``SENSITIVE_OPS``): ``--restricted --permission-mode dontAsk``
+      with ``--allowedTools`` strictly limited to validated exact commands.
+    - Level 1 / Level 4: rejected here (use ``build_read_only_argv`` for Level 1).
+    """
+    validate_prompt_safety(prompt)
+    if resume and not session_id:
+        raise ClaudeInvocationError("session_id is required when resume=True.")
+    if max_budget_usd is not None and (max_budget_usd <= 0 or max_budget_usd > 50):
+        raise ClaudeInvocationError("max_budget_usd must be > 0 and <= 50.")
+
+    if level == PermissionLevel.MODIFY_FILES:
+        argv: list[str] = [
+            str(claude_exe),
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--restricted",
+            "--permission-mode",
+            "acceptEdits",
+            "--permission-prompts",
+            "none",
+            "--tools",
+            LEVEL_2_TOOLS,
+            "--strict-mcp-config",
+        ]
+    elif level == PermissionLevel.SENSITIVE_OPS:
+        if not command_allowlist:
+            raise ClaudeInvocationError(
+                "Level 3 execution requires at least one validated command."
+            )
+        scoped_tools = [
+            f"Bash({validate_level_3_command(cmd)})" for cmd in command_allowlist
+        ]
+        argv = [
+            str(claude_exe),
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--restricted",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--tools",
+            LEVEL_3_BASE_TOOLS,
+            "--allowedTools",
+            *scoped_tools,
+            "--strict-mcp-config",
+        ]
+    else:
+        raise ClaudeInvocationError(
+            f"build_approved_argv only supports Level 2 or Level 3 (got {level})."
+        )
+
     if session_id:
         sid = _validate_uuid(session_id)
         if resume:

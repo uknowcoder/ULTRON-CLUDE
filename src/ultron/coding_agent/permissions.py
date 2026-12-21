@@ -22,8 +22,12 @@ from typing import Iterable
 
 from ultron.security.file_policy import DEFAULT_SENSITIVE_PATTERNS
 
-# Built-in Claude Code tools allowed for Level 1 read-only inspection.
+# Built-in Claude Code tools allowed per permission level.
 READ_ONLY_TOOLS = "Read,Grep,Glob"
+# Level 2 permits scoped file edits only — never Bash, PowerShell, or WebFetch.
+LEVEL_2_TOOLS = "Read,Grep,Glob,Edit,Write"
+# Level 3 permits Bash ONLY alongside an explicit, validated --allowedTools pattern.
+LEVEL_3_BASE_TOOLS = "Read,Grep,Glob,Bash"
 
 # Flags and mode values that must NEVER be passed to Claude Code.
 FORBIDDEN_FLAGS: frozenset[str] = frozenset(
@@ -209,10 +213,12 @@ def check_action_allowed(
     *,
     allow_level_2: bool = False,
     allow_level_3: bool = False,
+    approved: bool = False,
 ) -> PermissionDecision:
-    """Evaluate whether ``action`` may execute under current Phase/policy settings.
+    """Evaluate whether ``action`` may execute under current policy & approval state.
 
-    Unknown actions fail closed (denied as RESTRICTED).
+    Unknown actions and Level 4 actions always fail closed — even if ``approved=True``.
+    Level 2 and Level 3 require BOTH config opt-in AND an explicit consumed approval.
     """
     key = (action or "").strip().lower()
     level = ACTION_LEVELS.get(key)
@@ -235,15 +241,22 @@ def check_action_allowed(
                 level=level,
                 requires_approval=True,
                 reason=(
-                    f"Action '{key}' requires Level 3 approval and is disabled "
-                    "in Phase 2 until approval controls are implemented and tested."
+                    f"Action '{key}' is a Level 3 sensitive operation and is disabled "
+                    "by default (allow_level_3=false)."
                 ),
             )
+        if not approved:
+            return PermissionDecision(
+                allowed=False,
+                level=level,
+                requires_approval=True,
+                reason=f"Action '{key}' requires explicit user approval before running.",
+            )
         return PermissionDecision(
-            allowed=False,
+            allowed=True,
             level=level,
             requires_approval=True,
-            reason=f"Action '{key}' requires explicit user approval before running.",
+            reason="Level 3 sensitive operation approved for this exact action.",
         )
     if level == PermissionLevel.MODIFY_FILES:
         if not allow_level_2:
@@ -252,15 +265,22 @@ def check_action_allowed(
                 level=level,
                 requires_approval=True,
                 reason=(
-                    f"Action '{key}' requires Level 2 approval and is disabled "
-                    "in Phase 2 until approval controls are implemented and tested."
+                    f"Action '{key}' is a Level 2 file modification and is disabled "
+                    "by default (allow_level_2=false)."
                 ),
             )
+        if not approved:
+            return PermissionDecision(
+                allowed=False,
+                level=level,
+                requires_approval=True,
+                reason=f"Action '{key}' requires explicit user approval before editing files.",
+            )
         return PermissionDecision(
-            allowed=False,
+            allowed=True,
             level=level,
             requires_approval=True,
-            reason=f"Action '{key}' requires explicit user approval before editing files.",
+            reason="Level 2 file modification approved for this exact action.",
         )
     return PermissionDecision(
         allowed=True,
@@ -291,6 +311,46 @@ def assert_safe_argv(argv: Iterable[str]) -> None:
                 raise PermissionDeniedError(
                     "Permission mode 'bypassPermissions' is strictly forbidden."
                 )
+
+
+_DANGEROUS_COMMAND_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"[;&|`<>]|\$\(|\r|\n"),
+        "Shell chaining, piping, redirection, and subshells are not permitted.",
+    ),
+    (
+        re.compile(
+            r"\b(rm\s+-[a-z]*[rf]|rmdir\s+/s|del\s+/[sqf]|format\b|diskpart\b|"
+            r"reg\s+(add|delete|import)|netsh\b|schtasks\b|icacls\b|takeown\b|"
+            r"runas\b|sudo\b|invoke-expression\b|\biex\b|encodedcommand|"
+            r"shutdown\b|restart-computer\b)\b|(?<!\S)-enc(?:odedcommand)?\b",
+            re.I,
+        ),
+        "Destructive, privilege-escalation, or obfuscated commands are blocked.",
+    ),
+    (
+        re.compile(
+            r"\b(cloud-keys\.env|owner\.key|\.omniroute|\.ssh|\.claude|id_rsa|id_ed25519)\b",
+            re.I,
+        ),
+        "Commands referencing protected credential or config paths are blocked.",
+    ),
+)
+
+
+def validate_level_3_command(command: str) -> str:
+    """Validate a single exact Level 3 command before approval or execution."""
+    cleaned = (command or "").strip()
+    if not cleaned:
+        raise PermissionDeniedError("Level 3 action requires an exact command.")
+    if len(cleaned) > 240:
+        raise PermissionDeniedError("Level 3 command is too long (max 240 chars).")
+    if cleaned in ("*", "Bash(*)") or "(*)" in cleaned:
+        raise PermissionDeniedError("Wildcard command allowlists are strictly blocked.")
+    for pat, message in _DANGEROUS_COMMAND_PATTERNS:
+        if pat.search(cleaned):
+            raise PermissionDeniedError(message)
+    return cleaned
 
 
 def validate_prompt_safety(prompt: str) -> None:

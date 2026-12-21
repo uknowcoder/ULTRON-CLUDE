@@ -87,16 +87,18 @@ class TestConfig(unittest.TestCase):
             self.assertFalse(missing.exists())
             self.assertEqual(cfg.default_project, "ultron-test")
 
-    def test_rejects_enabling_level_2_or_3_in_phase_2(self) -> None:
-        with self.assertRaises(ConfigError):
-            CodingAgentConfig(allow_level_2=True)
-        with self.assertRaises(ConfigError):
-            CodingAgentConfig(allow_level_3=True)
+    def test_level_2_and_3_opt_in_only_and_default_false(self) -> None:
+        cfg_default = CodingAgentConfig()
+        self.assertFalse(cfg_default.allow_level_2)
+        self.assertFalse(cfg_default.allow_level_3)
+        cfg_opt_in = CodingAgentConfig(allow_level_2=True, allow_level_3=True)
+        self.assertTrue(cfg_opt_in.allow_level_2)
+        self.assertTrue(cfg_opt_in.allow_level_3)
 
-    def test_rejects_enabling_level_2_via_json(self) -> None:
+    def test_rejects_non_boolean_level_flags_via_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_file = Path(tmp) / "coding_agent.json"
-            cfg_file.write_text(json.dumps({"allow_level_2": True}), encoding="utf-8")
+            cfg_file.write_text(json.dumps({"allow_level_2": "yes"}), encoding="utf-8")
             with self.assertRaises(ConfigError):
                 load_config(cfg_file)
 

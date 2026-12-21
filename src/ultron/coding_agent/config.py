@@ -43,9 +43,9 @@ class ProjectEntry:
 class CodingAgentConfig:
     """Validated runtime configuration for the coding agent package.
 
-    Level 2 (file edits) and Level 3 (sensitive operations) are hard-locked to
-    ``False`` in Phase 2 until explicit approval flows are implemented and
-    verified in Phase 4.
+    Level 2 (file edits) and Level 3 (sensitive operations) default to
+    ``False`` (opt-in only) and always require single-use, hash-bound user
+    approval before execution. Level 4 (restricted operations) is always blocked.
     """
 
     claude_path: str = str(DEFAULT_CLAUDE_PATH)
@@ -76,16 +76,6 @@ class CodingAgentConfig:
             raise ConfigError("max_budget_usd must be > 0 and <= 50 when set.")
         if self.max_output_chars < 500 or self.max_output_chars > 200000:
             raise ConfigError("max_output_chars must be between 500 and 200000.")
-        if self.allow_level_2:
-            raise ConfigError(
-                "allow_level_2 cannot be enabled yet: Level 2 approval controls "
-                "are not implemented until Phase 4."
-            )
-        if self.allow_level_3:
-            raise ConfigError(
-                "allow_level_3 cannot be enabled yet: Level 3 approval controls "
-                "are not implemented until Phase 4."
-            )
 
 
 def _parse_projects(raw: Any) -> tuple[ProjectEntry, ...]:

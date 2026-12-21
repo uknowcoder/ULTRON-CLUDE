@@ -437,9 +437,10 @@ _GUARD_BUGBOUNTY = (
 )
 _GUARD_CODING_AGENT = (
     "For software-development tasks on the user's authorized projects, delegate to coding_agent "
-    "(currently strictly read-only Level 1: launch, open_project, list_projects, analyze, explain, "
-    "investigate, suggest, plan, status, stop). Never claim files were modified or commands were run; "
-    "file edits and shell commands remain disabled until explicit approval controls are added. "
+    "(Level 1 read-only: launch, open_project, list_projects, analyze, explain, investigate, "
+    "suggest, plan, status, stop). Level 2 edits and Level 3 commands are disabled by default "
+    "and, when enabled, always require explicit user approval first. Never claim files were "
+    "modified or commands were run unless an approved tool call actually did so. "
 )
 _GUARD_OUTRO = (
     "You can change your own code: when the user wants something added, changed or fixed in "
@@ -715,7 +716,13 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
             )
         mod = next((m for m in _modules() if name in m.NAMES), None)
         if mod is not None:
-            result = mod.run(name, args, said)
+            conv_ctx = getattr(mod, "current_conv", None)
+            conv_tok = conv_ctx.set(conv) if conv_ctx is not None else None
+            try:
+                result = mod.run(name, args, said)
+            finally:
+                if conv_ctx is not None and conv_tok is not None:
+                    conv_ctx.reset(conv_tok)
             if isinstance(result, dict) and "page" in result:
                 return untrusted.format("a web page", json.dumps(result["page"]))
             if isinstance(result, dict) and "final" in result:
@@ -879,6 +886,19 @@ def _announce(d: dict[str, Any]) -> str:
     )
 
 
+def _cancel_draft(draft: dict[str, Any]) -> None:
+    if draft.get("kind") != "pc":
+        return
+    mod_name = draft.get("mod", "")
+    mod = next((m for m in _modules() if m.__name__ == mod_name), None)
+    cancel_fn = getattr(mod, "cancel_pending", None) if mod is not None else None
+    if callable(cancel_fn):
+        try:
+            cancel_fn(draft)
+        except Exception:
+            logger.warning("Draft cancellation failed for %s", mod_name, exc_info=True)
+
+
 def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
     """Handle a pending draft/action. Returns the reply, or None to continue normally."""
     if draft.get("kind") == "pc":
@@ -887,6 +907,12 @@ def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
             mod = next((m for m in _modules() if m.__name__ == mod_name), None)
             if mod is None:
                 return "That action is disabled."
+            if draft.get("action") == "approved_coding_task":
+                from ultron import owner_lock
+
+                if not owner_lock.allowed("coding_agent"):
+                    _cancel_draft(draft)
+                    return "Owner lock is on: only you can run approved coding agent tasks."
             try:
                 result = mod.execute(draft["action"], draft["args"])
             except Exception as exc:
@@ -895,7 +921,10 @@ def _approved(conv: str, draft: dict[str, Any], last: str) -> str | None:
             log_action(conv, f"approved:{draft['action']}", draft["args"], result)
             return result
         if _NO.match(last):
+            _cancel_draft(draft)
             return "Okay, cancelled."
+        _cancel_draft(draft)
+        return None
     elif _YES.match(last):
         try:
             send_email(draft["to"], draft["subject"], draft["body"])
@@ -1548,6 +1577,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         return
     draft = _DRAFTS.pop(conv, None)
     if draft and time.time() - draft.get("ts", time.time()) > PENDING_SECONDS:
+        _cancel_draft(draft)
         draft = None
     if draft is not None:
         done = _approved(conv, draft, last)

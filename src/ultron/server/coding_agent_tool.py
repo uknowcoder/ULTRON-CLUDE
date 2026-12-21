@@ -1,23 +1,30 @@
 """OpenUltron server adapter for the modular Claude Code coding agent.
 
-Exposes the standard pluggable tool contract expected by ``ultron_brain._modules()``:
-``TOOLS``, ``NAMES``, and ``run(name, args, said)``.
+Exposes the pluggable tool contract expected by ``ultron_brain._modules()``:
+``TOOLS``, ``NAMES``, ``run(name, args, said)``, ``execute(action, args)``,
+and ``cancel_pending(draft)``.
 
-Phase 3 remains strictly **Level 1 read-only**:
-- Allowed: launch, open_project, list_projects, analyze, explain, investigate,
-  suggest, plan, status, stop.
-- Level 2 (file modifications), Level 3 (sensitive commands/operations), and
-  Level 4 (restricted operations) remain blocked inside ``ultron.coding_agent``.
-- Outputs produced by Claude Code are returned wrapped as ``{"untrusted": ...}``
-  so untrusted repository contents cannot trigger instructions in OpenUltron.
+Security guarantees:
+- Level 1 (read-only) actions run directly inside the project allowlist.
+- Level 2 (file modifications) and Level 3 (sensitive commands) remain **off by
+  default** (``allow_level_2=False``, ``allow_level_3=False``). When explicitly
+  enabled in config, ``run()`` never executes them — it returns a ``{"confirm": ...}``
+  proposal bound to the exact conversation and SHA-256 action hash.
+- ``execute()`` runs ONLY from ``ultron_brain._approved()`` after the user's next
+  explicit confirmation, re-checks Owner Lock, and consumes a single-use approval.
+- Outputs from Claude Code are returned as ``{"untrusted": "Claude Code output", ...}``
+  so untrusted repository contents can never approve or trigger actions.
 """
 
 from __future__ import annotations
 
 import threading
+from contextvars import ContextVar
 from typing import Any
 
+from ultron import owner_lock
 from ultron.coding_agent.config import ConfigError
+from ultron.coding_agent.permissions import ACTION_LEVELS, PermissionLevel
 from ultron.coding_agent.router import CodingAgentRouter, summarize_for_voice
 from ultron.coding_agent.runner import TaskResult
 from ultron.server.ultron_safety import redact
@@ -26,25 +33,21 @@ _UNTRUSTED_ACTIONS = frozenset(
     {"analyze", "explain", "investigate", "suggest", "plan"}
 )
 
+# Set by ultron_brain._run_tool_raw() so approvals bind to the exact conversation.
+current_conv: ContextVar[str] = ContextVar("coding_agent_conv", default="")
+
 TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "coding_agent",
             "description": (
-                "Delegate software-development analysis tasks to Claude Code on an "
-                "explicitly authorized project directory. Currently strictly read-only "
-                "(Level 1): never modifies files or runs shell commands. "
-                "Actions: launch (check Claude Code + auth + project), "
-                "open_project (select an authorized project), "
-                "list_projects (list allowed projects), "
-                "analyze (architecture/code overview), "
-                "explain (explain a file, class, or function), "
-                "investigate (find likely causes of a bug without editing), "
-                "suggest (suggest improvements without editing), "
-                "plan (step-by-step implementation plan without editing), "
-                "status (check current/last coding task), "
-                "stop (cancel the running coding task)."
+                "Delegate software-development tasks to Claude Code on an explicitly "
+                "authorized project directory. Level 1 read-only actions (launch, "
+                "open_project, list_projects, analyze, explain, investigate, suggest, "
+                "plan, status, stop) run safely with no edits or commands. "
+                "Level 2 edits and Level 3 commands are disabled by default and, when "
+                "enabled, ALWAYS require explicit user approval first."
             ),
             "parameters": {
                 "type": "object",
@@ -75,6 +78,10 @@ TOOLS = [
                     "target_file": {
                         "type": "string",
                         "description": "Optional relative file path inside the authorized project.",
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "Exact single command for Level 3 approval when enabled.",
                     },
                 },
                 "required": ["action"],
@@ -123,8 +130,8 @@ def _format_result(action: str, result: TaskResult) -> str | dict[str, Any]:
 
 
 def run(name: str, args: dict[str, Any], said: str = "") -> str | dict[str, Any]:
-    """Execute a ``coding_agent`` tool call via :class:`CodingAgentRouter`."""
-    del said  # Only structured tool arguments and explicit policy drive execution.
+    """Execute a Level 1 action, or stage a Level 2/3 approval proposal."""
+    del said  # Only structured arguments and explicit policy drive execution.
     if name != "coding_agent":
         return f"Unknown coding agent tool: {name}"
     if not isinstance(args, dict):
@@ -135,18 +142,56 @@ def run(name: str, args: dict[str, Any], said: str = "") -> str | dict[str, Any]
         return "Please specify which coding agent action you want to run."
 
     project_raw = args.get("project")
-    project = str(project_raw).strip() if isinstance(project_raw, str) and project_raw.strip() else None
+    project = (
+        str(project_raw).strip()
+        if isinstance(project_raw, str) and project_raw.strip()
+        else None
+    )
     prompt_raw = args.get("prompt")
     prompt = str(prompt_raw).strip() if isinstance(prompt_raw, str) else ""
     target_raw = args.get("target_file")
     target_file = (
-        str(target_raw).strip() if isinstance(target_raw, str) and target_raw.strip() else None
+        str(target_raw).strip()
+        if isinstance(target_raw, str) and target_raw.strip()
+        else None
+    )
+    cmd_raw = args.get("command")
+    command = (
+        str(cmd_raw).strip() if isinstance(cmd_raw, str) and cmd_raw.strip() else None
     )
 
     try:
         router = get_router()
     except ConfigError as exc:
         return redact(f"Coding agent configuration error: {exc}")
+
+    level = ACTION_LEVELS.get(action)
+    if level in (PermissionLevel.MODIFY_FILES, PermissionLevel.SENSITIVE_OPS):
+        conv = current_conv.get().strip() or "default"
+        req, res = router.propose_action(
+            conv,
+            action,
+            project=project,
+            prompt=prompt,
+            target_file=target_file,
+            command=command,
+        )
+        if req is None:
+            return redact(res.summary)
+        return {
+            "confirm": req.summary,
+            "action": "approved_coding_task",
+            "args": {
+                "approval_id": req.approval_id,
+                "conv": req.conv,
+                "action": req.action,
+                "project_alias": req.project_alias,
+                "project_path": req.project_path,
+                "prompt": req.prompt,
+                "target_file": req.target_file,
+                "command_allowlist": list(req.command_allowlist),
+            },
+        }
 
     result = router.execute_action(
         action,
@@ -155,3 +200,52 @@ def run(name: str, args: dict[str, Any], said: str = "") -> str | dict[str, Any]
         target_file=target_file,
     )
     return _format_result(action, result)
+
+
+def execute(action: str, args: dict[str, Any]) -> str:
+    """Run one explicitly approved Level 2/3 task (called only by ``_approved()``)."""
+    if action != "approved_coding_task":
+        return f"Unknown approved coding agent action: {action}"
+    if not owner_lock.allowed("coding_agent"):
+        return "Owner lock is on: only you can run approved coding agent tasks."
+    if not isinstance(args, dict):
+        return "Invalid approved coding task arguments."
+
+    try:
+        router = get_router()
+    except ConfigError as exc:
+        return redact(f"Coding agent configuration error: {exc}")
+
+    cmd_list_raw = args.get("command_allowlist") or ()
+    command_allowlist = (
+        tuple(str(c) for c in cmd_list_raw)
+        if isinstance(cmd_list_raw, (list, tuple))
+        else ()
+    )
+    result = router.execute_approved(
+        str(args.get("approval_id") or ""),
+        conv=str(args.get("conv") or ""),
+        action=str(args.get("action") or ""),
+        project_alias=str(args.get("project_alias") or ""),
+        project_path=str(args.get("project_path") or ""),
+        prompt=str(args.get("prompt") or ""),
+        target_file=(
+            str(args["target_file"]) if args.get("target_file") is not None else None
+        ),
+        command_allowlist=command_allowlist,
+    )
+    return summarize_for_voice(result.summary)
+
+
+def cancel_pending(draft: dict[str, Any]) -> bool:
+    """Revoke any pending approval associated with a cancelled/expired draft."""
+    args = draft.get("args") if isinstance(draft, dict) else None
+    if not isinstance(args, dict):
+        return False
+    approval_id = str(args.get("approval_id") or "")
+    if not approval_id:
+        return False
+    try:
+        return get_router().cancel_approval(approval_id)
+    except ConfigError:
+        return False
