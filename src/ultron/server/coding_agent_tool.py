@@ -203,6 +203,12 @@ def run(name: str, args: dict[str, Any], said: str = "") -> str | dict[str, Any]
         }
 
     if current_async.get() and action in _UNTRUSTED_ACTIONS:
+        if not conv:
+            last_task_accepted.set(False)
+            return (
+                "Coding agent async execution requires an explicitly bound "
+                "conversation ID (direct calls without conversation context are blocked)."
+            )
         accepted, result = router.start_read_only_async(
             conv,
             action,
@@ -235,14 +241,7 @@ def task_event_snapshot(
             owner_verified=owner_verified,
         )
     except ConfigError:
-        return {
-            "state": "idle",
-            "task_id": None,
-            "action": "",
-            "elapsed_s": 0.0,
-            "error_type": None,
-            "finished_at": 0.0,
-        }
+        return {"state": "idle"}
 
 
 def execute(action: str, args: dict[str, Any]) -> str:

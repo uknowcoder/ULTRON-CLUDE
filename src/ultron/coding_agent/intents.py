@@ -44,6 +44,41 @@ _META_QUESTION = re.compile(
     re.I,
 )
 
+_SENTENCE_SPLIT = re.compile(r"[.?!]+(?:\s+|$)")
+_TRAVERSAL_OR_ABS_PATH = re.compile(
+    r"(?:^|[\\/])\.\.(?:[\\/]|$)|^\s*[\\/]|(?:^|[\s'\"])[A-Za-z]:[\\/]?|\\\\"
+)
+_WAKE_PREFIX_ONLY = re.compile(
+    r"^\s*(?:(?:hey|ok|okay|hi)\s+)?ultron[\s,!]+",
+    re.I,
+)
+
+
+def _has_disallowed_extra_sentence(text: str) -> bool:
+    """Return True if any sentence after the first contains a destructive/L2/L3 verb."""
+    parts = [p.strip() for p in _SENTENCE_SPLIT.split(text.strip()) if p.strip()]
+    if len(parts) <= 1:
+        return False
+    return any(_DISALLOWED_CLAUSE_VERBS.search(part) for part in parts[1:])
+
+
+def _clean_clarification_project(text: str) -> str | None:
+    """Strip wake-word/polite filler without mangling aliases like ``ultron-test``."""
+    raw = text.strip().strip(".?!,")
+    raw = _WAKE_PREFIX_ONLY.sub("", raw, count=1).strip()
+    raw = re.sub(
+        r"^(?:please|open|use|the|my)\s+|[\s,]+(?:project|please|sir|ultron)$",
+        "",
+        raw,
+        flags=re.I,
+    ).strip()
+    if not raw:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]*", raw):
+        return raw
+    return _clean_project_name(normalize_voice_text(text))
+
+
 # Recognizable source file token (e.g. "app.py", "src/main.ts", "tests\a.py").
 _FILE_TOKEN = re.compile(
     r"(?:[A-Za-z0-9_.-]+[\\/])*[A-Za-z0-9_.-]+\.(?:py|js|mjs|ts|tsx|jsx|json|toml|yaml|yml|md|rs|go|java|cs|cpp|c|h|html|css|sh|cmd|ps1|sql|txt)\b",
@@ -202,7 +237,7 @@ def parse_voice_intent(text: str) -> VoiceIntent | None:
         return None
     if _PROTECTED_SECRET_REF.search(text) or _PROTECTED_SECRET_REF.search(norm):
         return None
-    if _DISALLOWED_COMPOUND_CLAUSE.search(norm):
+    if _DISALLOWED_COMPOUND_CLAUSE.search(norm) or _has_disallowed_extra_sentence(text):
         return None
     if re.fullmatch(r"(?:yes|yeah|yep|yup|no|nope|nah|ok|okay|sure|cancel|stop)", norm, re.I):
         return None
@@ -473,6 +508,21 @@ def resolve_clarification_reply(
             "I cancelled that question because the input contained disallowed characters.",
         )
 
+    # Reject traversal, absolute, drive-qualified, UNC, and ADS path syntax
+    # BEFORE normalization or filename extraction so unsafe prefixes are never stripped.
+    if _TRAVERSAL_OR_ABS_PATH.search(text):
+        return (
+            "unsafe",
+            None,
+            "I cancelled that question because the path is not allowed.",
+        )
+    if pending.action in ("explain", "open_project") and ":" in text:
+        return (
+            "unsafe",
+            None,
+            "I cancelled that question because the path is not allowed.",
+        )
+
     if is_cancel_phrase(text):
         return ("cancelled", None, "Okay, cancelled.")
 
@@ -548,7 +598,7 @@ def resolve_clarification_reply(
         return ("unrelated", None, "")
 
     if pending.action == "open_project":
-        proj = _clean_project_name(norm)
+        proj = _clean_clarification_project(text)
         if proj and len(proj) <= 64 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]*", proj):
             return ("resolved", VoiceIntent(action="open_project", project=proj), "")
         return ("unrelated", None, "")

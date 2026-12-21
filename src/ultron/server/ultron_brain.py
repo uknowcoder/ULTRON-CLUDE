@@ -725,6 +725,13 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
             finally:
                 if conv_ctx is not None and conv_tok is not None:
                     conv_ctx.reset(conv_tok)
+            if (
+                name == "coding_agent"
+                and isinstance(args, dict)
+                and str(args.get("action") or "").strip().lower() == "stop"
+                and owner_lock.allowed("coding_agent")
+            ):
+                _clear_pending_coding_state(conv)
             if isinstance(result, dict) and "page" in result:
                 return untrusted.format("a web page", json.dumps(result["page"]))
             if isinstance(result, dict) and "final" in result:
@@ -1357,6 +1364,14 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 ]
 
 
+def _clear_pending_coding_state(conv: str) -> None:
+    """Revoke any pending draft/approval and Level 1 clarification for ``conv``."""
+    pending_draft = _DRAFTS.pop(conv, None)
+    if pending_draft is not None:
+        _cancel_draft(pending_draft)
+    _CLARIFY.pop(conv, None)
+
+
 def _dispatch_coding_intent(conv: str, intent: Any, said: str) -> str:
     """Execute one already-parsed Level 1 coding-agent intent with full safety gates."""
     from ultron import owner_lock
@@ -1378,10 +1393,7 @@ def _dispatch_coding_intent(conv: str, intent: Any, said: str) -> str:
     result = _run_tool(conv, "coding_agent", intent.to_tool_args(), said)
     # Only clear pending approvals/clarifications when stop was actually authorized.
     if intent.action == "stop" and owner_lock.allowed("coding_agent"):
-        pending_draft = _DRAFTS.pop(conv, None)
-        if pending_draft is not None:
-            _cancel_draft(pending_draft)
-        _CLARIFY.pop(conv, None)
+        _clear_pending_coding_state(conv)
     # Ambiguous multi-project match: seed a Level 1 clarification slot (separate from _DRAFTS).
     if (
         intent.action == "open_project"

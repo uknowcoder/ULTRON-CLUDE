@@ -296,6 +296,26 @@ def build_sanitized_env(base_env: dict[str, str] | None = None) -> dict[str, str
     return clean
 
 
+def _wait_job_empty(
+    job: _WindowsJob, *, timeout_s: float = 2.0, poll_s: float = 0.02
+) -> bool:
+    """Poll a Windows Job Object until ``ActiveProcesses == 0`` or timeout.
+
+    Returns ``False`` if the Job state is unavailable (``None``) or processes
+    remain active when the deadline expires.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        active = job.active_processes()
+        if active == 0:
+            return True
+        if active is None:
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll_s)
+
+
 def terminate_process_tree(
     proc: subprocess.Popen[str],
     *,
@@ -309,7 +329,14 @@ def terminate_process_tree(
     if proc.poll() is not None:
         if job is not None:
             active = job.active_processes()
-            return active in (None, 0)
+            if active == 0:
+                return True
+            if active is None:
+                # Unavailable Job state must never be treated as confirmed exit.
+                return False
+            # Parent exited while descendants are still active in the Job.
+            job.terminate(1)
+            return _wait_job_empty(job, timeout_s=2.0)
         return True
 
     if job is not None:
@@ -325,8 +352,7 @@ def terminate_process_tree(
             except (OSError, subprocess.TimeoutExpired):
                 pass
         exited = proc.poll() is not None
-        active = job.active_processes()
-        return exited and active == 0
+        return exited and _wait_job_empty(job, timeout_s=2.0)
 
     # Fallback when no Job Object is attached (e.g. non-Windows or restricted parent Job):
     # terminate via Popen's live kernel handle only.
@@ -556,14 +582,24 @@ class TaskRunner:
         *,
         owner_verified: bool = False,
     ) -> dict[str, Any]:
-        """Return non-sensitive metadata for globally polled HUD events.
+        """Return strictly scoped task metadata for globally polled HUD events.
 
-        Never includes ``summary`` or ``prompt``. Includes ``project`` (alias)
-        **only** when ``owner_verified`` is ``True`` AND ``requesting_conv``
-        matches the task's ``owner_conv``.
+        Never includes ``summary`` or ``prompt``. When ``owner_verified`` is
+        ``False`` or ``requesting_conv`` does not match a non-empty
+        ``owner_conv``, returns **only** ``{"state": "busy" | "idle"}``.
         """
         with self._state_lock:
             state = self._state
+            authorized_owner = (
+                owner_verified
+                and bool(requesting_conv)
+                and bool(self._owner_conv)
+                and requesting_conv == self._owner_conv
+            )
+            if not authorized_owner:
+                return {
+                    "state": "busy" if state == TaskState.RUNNING else TaskState.IDLE.value
+                }
             elapsed = 0.0
             if self._started_at:
                 end = (
@@ -572,23 +608,15 @@ class TaskRunner:
                     else self._finished_at
                 )
                 elapsed = max(0.0, round(end - self._started_at, 1))
-            include_project = (
-                owner_verified
-                and bool(requesting_conv)
-                and bool(self._owner_conv)
-                and requesting_conv == self._owner_conv
-            )
-            snap: dict[str, Any] = {
+            return {
                 "state": state.value,
                 "task_id": self._task_id,
                 "action": self._action,
                 "elapsed_s": elapsed,
                 "error_type": self._last_error,
                 "finished_at": self._finished_wall,
+                "project": self._project,
             }
-            if include_project:
-                snap["project"] = self._project
-            return snap
 
     def stop(self, requesting_conv: str | None = None) -> StopResult:
         """Cancel the currently running task using handle/Job Object termination.
@@ -603,7 +631,9 @@ class TaskRunner:
                     confirmed=False,
                     message="No coding task is currently running.",
                 )
-            if requesting_conv is not None and self._owner_conv and requesting_conv != self._owner_conv:
+            if requesting_conv is not None and (
+                not self._owner_conv or requesting_conv != self._owner_conv
+            ):
                 return StopResult(
                     stopped=False,
                     confirmed=False,
@@ -642,6 +672,16 @@ class TaskRunner:
                 )
 
         confirmed = terminate_process_tree(proc, job=job)
+        if not confirmed:
+            # If the worker already verified ActiveProcesses == 0, committed
+            # CANCELLED ("cancelled"), and then closed the Job handle in finally:,
+            # active_processes() returns None strictly due to teardown ordering.
+            with self._state_lock:
+                confirmed = (
+                    self._generation == target_gen
+                    and self._state == TaskState.CANCELLED
+                    and self._last_error == "cancelled"
+                )
         if confirmed:
             return StopResult(
                 stopped=True,
@@ -782,7 +822,9 @@ class TaskRunner:
                 timeout_s=timeout_s,
                 env=env,
             )
-            if on_complete is not None:
+            with self._state_lock:
+                still_current = gen == self._generation
+            if on_complete is not None and still_current:
                 try:
                     on_complete(res)
                 except Exception:

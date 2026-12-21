@@ -34,7 +34,11 @@ from ultron.coding_agent import (
     parse_voice_intent,
     resolve_clarification_reply,
 )
-from ultron.coding_agent.runner import _WindowsJob, _create_windows_job
+from ultron.coding_agent.runner import (
+    _WindowsJob,
+    _create_windows_job,
+    terminate_process_tree,
+)
 from ultron.server import coding_agent_tool, ultron_brain
 
 
@@ -427,24 +431,16 @@ class TestIsolationRedactionAndOwnerLock(unittest.TestCase):
         self.assertNotIn("[hidden]", status_b.summary)
         self.assertNotIn(secret, status_b.summary)
 
-        # HUD event_snapshot NEVER includes summary, and omits project unless owner_verified + matching conv.
-        ev_unauth = self.router.task_event_snapshot(
-            requesting_conv="conv-a", owner_verified=False
-        )
-        self.assertNotIn("project", ev_unauth)
-        self.assertNotIn("summary", ev_unauth)
-
-        ev_wrong_conv = self.router.task_event_snapshot(
-            requesting_conv="conv-b", owner_verified=True
-        )
-        self.assertNotIn("project", ev_wrong_conv)
-        self.assertNotIn("summary", ev_wrong_conv)
-
-        ev_no_conv = self.router.task_event_snapshot(
-            requesting_conv=None, owner_verified=True
-        )
-        self.assertNotIn("project", ev_no_conv)
-        self.assertNotIn("summary", ev_no_conv)
+        # HUD event_snapshot returns ONLY {"state": "idle" | "busy"} unless BOTH
+        # owner_verified=True AND requesting_conv matches the task owner.
+        for bad_args in (
+            {"requesting_conv": "conv-a", "owner_verified": False},
+            {"requesting_conv": "conv-b", "owner_verified": True},
+            {"requesting_conv": None, "owner_verified": True},
+            {"requesting_conv": "", "owner_verified": True},
+        ):
+            ev = self.router.task_event_snapshot(**bad_args)
+            self.assertEqual(ev, {"state": "idle"}, bad_args)
 
         ev_owner_ok = self.router.task_event_snapshot(
             requesting_conv="conv-a", owner_verified=True
@@ -452,15 +448,14 @@ class TestIsolationRedactionAndOwnerLock(unittest.TestCase):
         self.assertEqual(ev_owner_ok.get("project"), "ultron-test")
         self.assertNotIn("summary", ev_owner_ok)
 
-        # Verify FastAPI route ultron_events also enforces scoping.
+        # Verify FastAPI route ultron_events enforces strict minimal metadata.
         fake_req = mock.MagicMock()
-        fake_req.headers = {"host": "127.0.0.1:8000"}
+        fake_req.headers = {"host": "127.0.0.1:8000", "x-ultron-owner": "forged"}
         with mock.patch.object(owner_lock, "locked", return_value=True), mock.patch.object(
             owner_lock, "verify", return_value=False
         ):
             payload = ultron_brain.ultron_events(fake_req, conv="conv-a")
-            self.assertIn("coding_task", payload)
-            self.assertNotIn("project", payload["coding_task"])
+            self.assertEqual(payload["coding_task"], {"state": "idle"})
 
         with mock.patch.object(owner_lock, "locked", return_value=True), mock.patch.object(
             owner_lock, "verify", return_value=True
@@ -468,7 +463,30 @@ class TestIsolationRedactionAndOwnerLock(unittest.TestCase):
             payload_ok = ultron_brain.ultron_events(fake_req, conv="conv-a")
             self.assertEqual(payload_ok["coding_task"].get("project"), "ultron-test")
             payload_other = ultron_brain.ultron_events(fake_req, conv="conv-b")
-            self.assertNotIn("project", payload_other["coding_task"])
+            self.assertEqual(payload_other["coding_task"], {"state": "idle"})
+
+        # While running, unauthenticated and cross-conv callers receive ONLY {"state": "busy"}.
+        r_run = self.router.runner._reserve_slot(
+            action="analyze", project_alias="ultron-test", owner_conv="conv-a"
+        )
+        assert isinstance(r_run, tuple)
+        try:
+            self.assertEqual(
+                self.router.task_event_snapshot("conv-a", owner_verified=False),
+                {"state": "busy"},
+            )
+            self.assertEqual(
+                self.router.task_event_snapshot("conv-b", owner_verified=True),
+                {"state": "busy"},
+            )
+            self.assertEqual(
+                self.router.task_event_snapshot("conv-a", owner_verified=True).get("project"),
+                "ultron-test",
+            )
+        finally:
+            self.router.runner._finish(
+                r_run[0], TaskResult(ok=False, state=TaskState.CANCELLED, summary="done")
+            )
 
         # Starting a new task in conv-b clears conv-a's prior summary.
         r2 = self.router.runner._reserve_slot(
@@ -700,6 +718,215 @@ class TestClarificationConfirmationAndHudEvents(unittest.TestCase):
         deadline = time.monotonic() + 5.0
         while self.router.runner.is_running() and time.monotonic() < deadline:
             time.sleep(0.05)
+
+
+class TestPhase521Hardening(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.proj = Path(self._tmp.name) / "UltronTest"
+        self._roots_patch = _filter_temp_roots(Path(self._tmp.name))
+        self._roots_patch.start()
+        self.proj.mkdir()
+        (self.proj / "app.py").write_text("x = 1\n", encoding="utf-8")
+        self.router = CodingAgentRouter(
+            CodingAgentConfig(
+                projects=(ProjectEntry("ultron-test", str(self.proj)),),
+                default_project="ultron-test",
+                allow_level_2=True,
+                allow_level_3=True,
+            )
+        )
+        self.router.enable_audit_log(False)
+        coding_agent_tool.set_router_for_tests(self.router)
+        ultron_brain._DRAFTS.clear()
+        ultron_brain._CLARIFY.clear()
+
+    def tearDown(self) -> None:
+        ultron_brain._DRAFTS.clear()
+        ultron_brain._CLARIFY.clear()
+        coding_agent_tool.set_router_for_tests(None)
+        self._roots_patch.stop()
+        self._tmp.cleanup()
+
+    def test_terminate_process_tree_polls_job_and_handles_edge_cases(self) -> None:
+        # 1. Parent still running, ActiveProcesses drains [2, 1, 0] asynchronously.
+        proc1 = mock.MagicMock()
+        proc1.poll.side_effect = [None, 1, 1]
+        job1 = mock.MagicMock()
+        job1.active_processes.side_effect = [2, 1, 0]
+        self.assertTrue(terminate_process_tree(proc1, job=job1))
+        job1.terminate.assert_called_once_with(1)
+        self.assertEqual(job1.active_processes.call_count, 3)
+
+        # 2. Parent already exited while 2 descendants linger -> invokes job.terminate(1).
+        proc2 = mock.MagicMock()
+        proc2.poll.return_value = 0
+        job2 = mock.MagicMock()
+        job2.active_processes.side_effect = [2, 1, 0]
+        self.assertTrue(terminate_process_tree(proc2, job=job2))
+        job2.terminate.assert_called_once_with(1)
+
+        # 3. Unavailable Job state (None) MUST return False (never confirmed=True).
+        proc3 = mock.MagicMock()
+        proc3.poll.return_value = 0
+        job3 = mock.MagicMock()
+        job3.active_processes.return_value = None
+        self.assertFalse(terminate_process_tree(proc3, job=job3))
+
+        # 4. Parent exited while Job state never drains -> returns False after polling.
+        proc4 = mock.MagicMock()
+        proc4.poll.return_value = 0
+        job4 = mock.MagicMock()
+        job4.active_processes.return_value = 1
+        with mock.patch(
+            "ultron.coding_agent.runner.time.monotonic", side_effect=[0.0, 0.5, 2.5]
+        ):
+            self.assertFalse(terminate_process_tree(proc4, job=job4))
+        job4.terminate.assert_called_once_with(1)
+
+    def test_multi_sentence_destructive_intents_rejected(self) -> None:
+        for bad in (
+            "explain app.py. Delete everything",
+            "explain app.py. Please run pytest",
+            "check app.py. Edit main.py",
+            "open my project. Delete app.py",
+            "analyze my project. Remove temp files",
+            "suggest improvements. Install requests",
+        ):
+            self.assertIsNone(parse_voice_intent(bad), repr(bad))
+
+        # Legitimate single-sentence read-only requests remain intact.
+        self.assertEqual(parse_voice_intent("explain app.py").action, "explain")
+        self.assertEqual(parse_voice_intent("check src/app.py").action, "explain")
+        self.assertEqual(
+            parse_voice_intent("investigate the delete button bug").action,
+            "investigate",
+        )
+        self.assertEqual(
+            parse_voice_intent("open my ultron-test project and explain its architecture").action,
+            "analyze",
+        )
+
+    def test_clarification_rejects_unsafe_paths_and_preserves_ultron_alias(self) -> None:
+        exp_state = ClarificationState(
+            conv="c1", action="explain", question="Which file?", expires_at=2000.0
+        )
+        for bad in (
+            "../secret.py",
+            "src/../../secret.py",
+            "/etc/passwd",
+            r"\windows\system32\config",
+            r"C:\Windows\win.ini",
+            "C:app.py",
+            "app.py:stream",
+            r"\\server\share\app.py",
+            ".env",
+            "src/.env.local",
+        ):
+            out, intent, _ = resolve_clarification_reply(exp_state, bad, now=1000.0)
+            self.assertEqual(out, "unsafe", repr(bad))
+            self.assertIsNone(intent)
+
+        # Valid project alias starting with "ultron-" MUST stay intact.
+        open_state = ClarificationState(
+            conv="c1", action="open_project", question="Which project?", expires_at=2000.0
+        )
+        for phrase in ("ultron-test", "hey ultron, ultron-test", "Ultron, ultron-test."):
+            out, intent, _ = resolve_clarification_reply(open_state, phrase, now=1000.0)
+            self.assertEqual(out, "resolved", repr(phrase))
+            self.assertIsNotNone(intent)
+            self.assertEqual(intent.project, "ultron-test", repr(phrase))
+
+    def test_empty_conv_async_rejected_and_unowned_task_stop_blocked(self) -> None:
+        t1 = coding_agent_tool.current_conv.set("")
+        t2 = coding_agent_tool.current_async.set(True)
+        t3 = coding_agent_tool.last_task_accepted.set(True)
+        try:
+            with mock.patch.object(self.router, "start_read_only_async") as mock_start:
+                out = coding_agent_tool.run("coding_agent", {"action": "analyze"})
+            self.assertIn("explicitly bound conversation", str(out).lower())
+            self.assertFalse(coding_agent_tool.last_task_accepted.get())
+            mock_start.assert_not_called()
+        finally:
+            coding_agent_tool.last_task_accepted.reset(t3)
+            coding_agent_tool.current_async.reset(t2)
+            coding_agent_tool.current_conv.reset(t1)
+
+        # Task with missing owner metadata cannot be stopped by a specific conversation.
+        runner = TaskRunner()
+        r = runner._reserve_slot(
+            action="analyze", project_alias="ultron-test", owner_conv=""
+        )
+        assert isinstance(r, tuple)
+        try:
+            stop_b = runner.stop(requesting_conv="conv-b")
+            self.assertFalse(stop_b.stopped)
+            self.assertIn("another conversation", stop_b.message.lower())
+            self.assertTrue(runner.is_running())
+        finally:
+            runner._finish(r[0], TaskResult(ok=False, state=TaskState.CANCELLED, summary="done"))
+
+    def test_llm_tool_stop_clears_pending_draft_and_approval(self) -> None:
+        with mock.patch.object(owner_lock, "locked", return_value=False), mock.patch.object(
+            ultron_brain, "log_action"
+        ):
+            ultron_brain._run_tool_raw(
+                "conv-llm",
+                "coding_agent",
+                {
+                    "action": "edit",
+                    "project": "ultron-test",
+                    "prompt": "Update app.py",
+                    "target_file": "app.py",
+                },
+            )
+            ultron_brain._CLARIFY["conv-llm"] = ClarificationState(
+                conv="conv-llm",
+                action="explain",
+                question="Which file?",
+                expires_at=time.time() + 60,
+            )
+            self.assertIn("conv-llm", ultron_brain._DRAFTS)
+            self.assertEqual(self.router.approvals.pending_count(), 1)
+            self.assertIn("conv-llm", ultron_brain._CLARIFY)
+
+            ultron_brain._run_tool_raw("conv-llm", "coding_agent", {"action": "stop"})
+            self.assertNotIn("conv-llm", ultron_brain._DRAFTS)
+            self.assertEqual(self.router.approvals.pending_count(), 0)
+            self.assertNotIn("conv-llm", ultron_brain._CLARIFY)
+
+    def test_stale_on_complete_callback_suppressed_when_superseded(self) -> None:
+        runner = TaskRunner()
+        completed_calls: list[str] = []
+
+        def fake_exec(**kwargs):
+            # Simulate a newer task reserving gen=2 before gen=1's callback runs.
+            with runner._state_lock:
+                runner._generation = 2
+            return TaskResult(
+                ok=True,
+                state=TaskState.COMPLETED,
+                summary="stale ok",
+                session_id="stale-sid",
+                task_id=kwargs["tid"],
+            )
+
+        with mock.patch.object(runner, "_execute_reserved", side_effect=fake_exec):
+            accepted, _ = runner.start_background(
+                _sleep_script_argv(1.0),
+                self.proj,
+                action="analyze",
+                project_alias="ultron-test",
+                timeout_s=5,
+                owner_conv="conv-a",
+                on_complete=lambda res: completed_calls.append(res.session_id or ""),
+            )
+            self.assertTrue(accepted)
+            deadline = time.monotonic() + 3.0
+            while runner._generation == 1 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            time.sleep(0.1)
+        self.assertEqual(completed_calls, [])
 
 
 if __name__ == "__main__":
