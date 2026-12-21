@@ -457,21 +457,33 @@ def _validate_git_args(args: list[str]) -> None:
             if not re.fullmatch(r"[A-Za-z0-9_./:~@-]+", tok) or ".." in tok.split("/"):
                 if not re.fullmatch(r"HEAD(?:~\d+)?|main|origin/main|[0-9a-f]{7,40}", tok):
                     raise PermissionDeniedError(f"Unsafe git argument: '{tok}'.")
-            # Inspect the path portion separately for ref:path arguments (e.g. HEAD:.env.local).
+            # Inspect the complete path portion for Git ref:path and :stage:path syntax.
             candidates = [tok]
             if ":" in tok:
-                git_path = tok.rsplit(":", 1)[1]
-                if git_path:
-                    candidates.append(git_path)
-                    git_parts = [p for p in git_path.replace("\\", "/").split("/") if p]
-                    if ".." in git_parts:
-                        raise PermissionDeniedError(
-                            f"Traversal in git path argument is blocked: '{tok}'."
-                        )
-                    if any(p.lower() == ".git" for p in git_parts):
-                        raise PermissionDeniedError(
-                            f"Access to '.git' internals is blocked: '{tok}'."
-                        )
+                stage_match = re.fullmatch(r":[0-3]:(.*)", tok)
+                if stage_match:
+                    git_path = stage_match.group(1)
+                else:
+                    _, git_path = tok.split(":", 1)
+                if not git_path:
+                    raise PermissionDeniedError(
+                        f"Empty path in git ref:path argument is not allowed: '{tok}'."
+                    )
+                if ":" in git_path:
+                    raise PermissionDeniedError(
+                        f"Unexpected ':' in git path argument is blocked: '{tok}'."
+                    )
+                candidates.append(git_path)
+                git_parts = [p for p in git_path.replace("\\", "/").split("/") if p and p != "."]
+                if ".." in git_parts:
+                    raise PermissionDeniedError(
+                        f"Traversal in git path argument is blocked: '{tok}'."
+                    )
+                if any(p.lower() == ".git" for p in git_parts):
+                    raise PermissionDeniedError(
+                        f"Access to '.git' internals is blocked: '{tok}'."
+                    )
+                candidates.extend(git_parts)
             for cand in candidates:
                 if is_sensitive_filename(cand):
                     raise PermissionDeniedError(
