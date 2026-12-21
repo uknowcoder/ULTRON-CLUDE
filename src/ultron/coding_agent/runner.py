@@ -337,7 +337,9 @@ def terminate_process_tree(
             # Parent exited while descendants are still active in the Job.
             job.terminate(1)
             return _wait_job_empty(job, timeout_s=2.0)
-        return True
+        # Without Job containment on Windows, descendant exit cannot be confirmed
+        # even after the parent process has exited.
+        return os.name != "nt"
 
     if job is not None:
         job.terminate(1)
@@ -673,9 +675,12 @@ class TaskRunner:
 
         confirmed = terminate_process_tree(proc, job=job)
         if not confirmed:
-            # If the worker already verified ActiveProcesses == 0, committed
-            # CANCELLED ("cancelled"), and then closed the Job handle in finally:,
-            # active_processes() returns None strictly due to teardown ordering.
+            # If the worker already verified ActiveProcesses == 0 (or cancelled
+            # pre-spawn before Popen), committed CANCELLED ("cancelled"), and then
+            # closed the Job handle in finally:, active_processes() returns None
+            # strictly due to teardown ordering. When no Job containment exists on
+            # Windows, terminate_process_tree() returns False so the worker commits
+            # error_type == "cancel_unconfirmed" and this check stays False.
             with self._state_lock:
                 confirmed = (
                     self._generation == target_gen

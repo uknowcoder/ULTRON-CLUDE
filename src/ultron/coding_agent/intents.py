@@ -44,10 +44,13 @@ _META_QUESTION = re.compile(
     re.I,
 )
 
-_SENTENCE_SPLIT = re.compile(r"[.?!]+(?:\s+|$)")
+_SENTENCE_SPLIT = re.compile(
+    r"[?!]+(?:\s+|$|(?=[A-Za-z]))|\.(?:\s+|$)|(?<=[A-Za-z0-9])\.(?=[A-Z](?:[a-z]{1,}|[A-Z]{2,}))"
+)
 _TRAVERSAL_OR_ABS_PATH = re.compile(
     r"(?:^|[\\/])\.\.(?:[\\/]|$)|^\s*[\\/]|(?:^|[\s'\"])[A-Za-z]:[\\/]?|\\\\"
 )
+_INVESTIGATE_ADS = re.compile(r"[A-Za-z0-9_.-]:[A-Za-z0-9_$:]")
 _WAKE_PREFIX_ONLY = re.compile(
     r"^\s*(?:(?:hey|ok|okay|hi)\s+)?ultron[\s,!]+",
     re.I,
@@ -99,14 +102,15 @@ _PROTECTED_SECRET_REF = re.compile(
 _DISALLOWED_CLAUSE_VERBS = re.compile(
     r"\b(?:delete|remove|rm|erase|edit|modify|update|overwrite|create|write|"
     r"refactor|run|exec|execute|install|uninstall|push|reset|clean|commit|"
-    r"implement|patch|migrate|deploy|sudo|runas|chmod|chown|kill)\b",
+    r"implement|patch|migrate|deploy|sudo|runas|chmod|chown|kill|"
+    r"drop|shutdown|reboot|move)\b",
     re.I,
 )
 _DISALLOWED_COMPOUND_CLAUSE = re.compile(
     r"(?:\b(?:and|then)\b|,)[^.?!]*\b(?:delete|remove|rm|erase|edit|modify|update|"
     r"overwrite|create|write|refactor|run|exec|execute|install|uninstall|"
     r"push|reset|clean|commit|implement|patch|migrate|deploy|sudo|runas|"
-    r"chmod|chown|kill)\b",
+    r"chmod|chown|kill|drop|shutdown|reboot|move)\b",
     re.I,
 )
 
@@ -509,14 +513,22 @@ def resolve_clarification_reply(
         )
 
     # Reject traversal, absolute, drive-qualified, UNC, and ADS path syntax
-    # BEFORE normalization or filename extraction so unsafe prefixes are never stripped.
-    if _TRAVERSAL_OR_ABS_PATH.search(text):
+    # on stripped raw input BEFORE normalization or filename extraction so
+    # leading whitespace or unsafe prefixes are never stripped into safe names.
+    raw = text.strip()
+    if _TRAVERSAL_OR_ABS_PATH.search(raw):
         return (
             "unsafe",
             None,
             "I cancelled that question because the path is not allowed.",
         )
-    if pending.action in ("explain", "open_project") and ":" in text:
+    if pending.action in ("explain", "open_project") and ":" in raw:
+        return (
+            "unsafe",
+            None,
+            "I cancelled that question because the path is not allowed.",
+        )
+    if pending.action == "investigate" and _INVESTIGATE_ADS.search(raw):
         return (
             "unsafe",
             None,

@@ -787,11 +787,18 @@ class TestPhase521Hardening(unittest.TestCase):
     def test_multi_sentence_destructive_intents_rejected(self) -> None:
         for bad in (
             "explain app.py. Delete everything",
+            "explain app.py.DELETE everything",
+            "explain app.py!delete everything",
+            "explain app.py?run pytest",
             "explain app.py. Please run pytest",
             "check app.py. Edit main.py",
             "open my project. Delete app.py",
             "analyze my project. Remove temp files",
             "suggest improvements. Install requests",
+            "explain app.py. Drop the database",
+            "explain app.py. Shutdown PC",
+            "explain app.py. Reboot now",
+            "explain app.py. Move app.py to temp",
         ):
             self.assertIsNone(parse_voice_intent(bad), repr(bad))
 
@@ -813,6 +820,7 @@ class TestPhase521Hardening(unittest.TestCase):
         )
         for bad in (
             "../secret.py",
+            "  ../secret.py  ",
             "src/../../secret.py",
             "/etc/passwd",
             r"\windows\system32\config",
@@ -836,6 +844,27 @@ class TestPhase521Hardening(unittest.TestCase):
             self.assertEqual(out, "resolved", repr(phrase))
             self.assertIsNotNone(intent)
             self.assertEqual(intent.project, "ultron-test", repr(phrase))
+
+        # Investigate clarification rejects ADS syntax while preserving natural-language colons.
+        inv_state = ClarificationState(
+            conv="c1", action="investigate", question="Which bug?", expires_at=2000.0
+        )
+        for bad_inv in ("app.py:stream", "src/app.py::$DATA", "  ../secret.py  "):
+            out, intent, _ = resolve_clarification_reply(inv_state, bad_inv, now=1000.0)
+            self.assertEqual(out, "unsafe", repr(bad_inv))
+            self.assertIsNone(intent)
+        out_ok, intent_ok, _ = resolve_clarification_reply(
+            inv_state, "error: timeout on login", now=1000.0
+        )
+        self.assertEqual(out_ok, "resolved")
+        self.assertIsNotNone(intent_ok)
+        self.assertEqual(intent_ok.action, "investigate")
+
+    @unittest.skipUnless(os.name == "nt", "Windows uncontained fallback test")
+    def test_terminate_process_tree_exited_without_job_returns_false_on_windows(self) -> None:
+        proc = mock.MagicMock()
+        proc.poll.return_value = 0
+        self.assertFalse(terminate_process_tree(proc, job=None))
 
     def test_empty_conv_async_rejected_and_unowned_task_stop_blocked(self) -> None:
         t1 = coding_agent_tool.current_conv.set("")
