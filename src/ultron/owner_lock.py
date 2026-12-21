@@ -18,7 +18,7 @@ from ultron.core.paths import get_config_dir
 KEY = get_config_dir() / "owner.key"
 # Tools/actions gated when the lock is on. Keep this list tight: only the ones
 # that change or control Ultron itself, never everyday answers.
-OWNER_ONLY = {"self_dev", "restart"}
+OWNER_ONLY = {"self_dev", "restart", "coding_agent"}
 # Set per request from the X-Ultron-Owner header (see _check); read by allowed().
 owner_ok: ContextVar[bool] = ContextVar("owner_ok", default=False)
 

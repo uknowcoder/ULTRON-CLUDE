@@ -435,6 +435,12 @@ _GUARD_BUGBOUNTY = (
     "asks the user first), bugbounty_findings and bugbounty_report. Only ever test hosts the user put in scope; "
     "the tools refuse anything out of scope, and you never submit a report automatically. "
 )
+_GUARD_CODING_AGENT = (
+    "For software-development tasks on the user's authorized projects, delegate to coding_agent "
+    "(currently strictly read-only Level 1: launch, open_project, list_projects, analyze, explain, "
+    "investigate, suggest, plan, status, stop). Never claim files were modified or commands were run; "
+    "file edits and shell commands remain disabled until explicit approval controls are added. "
+)
 _GUARD_OUTRO = (
     "You can change your own code: when the user wants something added, changed or fixed in "
     "Ultron itself (a button, the desktop app, the HUD, your voice, your tools, how you behave), "
@@ -476,12 +482,17 @@ def _bugbounty_enabled() -> bool:
     return not _env_disabled("ULTRON_DISABLE_BUGBOUNTY")
 
 
+def coding_agent_enabled() -> bool:
+    return not _env_disabled("ULTRON_DISABLE_CODING_AGENT")
+
+
 def _guard_prompt() -> str:
     return (
         _GUARD_INTRO
         + (_GUARD_DESKTOP if desktop_control_enabled() else "")
         + _GUARD_CORE_TOOLS
         + (_GUARD_BUGBOUNTY if _bugbounty_enabled() else "")
+        + (_GUARD_CODING_AGENT if coding_agent_enabled() else "")
         + _GUARD_OUTRO
     )
 
@@ -513,6 +524,10 @@ def _modules() -> tuple[Any, ...]:
         from ultron.server import bugbounty
 
         modules.append(bugbounty)
+    if coding_agent_enabled():
+        from ultron.server import coding_agent_tool
+
+        modules.append(coding_agent_tool)
     return tuple(modules)
 
 
@@ -1287,6 +1302,34 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
                     re.I,
                 )
             },
+        ),
+    ),
+    (
+        re.compile(
+            r"(launch|start|open)( the)? claude code",
+            re.I,
+        ),
+        lambda m: (
+            ("coding_agent", {"action": "launch"}) if coding_agent_enabled() else None
+        ),
+    ),
+    (
+        re.compile(
+            r"(show|check|what('?s| is))( the| my)? (current )?(coding |claude code )?task status"
+            r"|coding (agent |task )?status|claude code status",
+            re.I,
+        ),
+        lambda m: (
+            ("coding_agent", {"action": "status"}) if coding_agent_enabled() else None
+        ),
+    ),
+    (
+        re.compile(
+            r"(stop|cancel|abort)( the| my)? (current )?(coding task|claude code( task)?)",
+            re.I,
+        ),
+        lambda m: (
+            ("coding_agent", {"action": "stop"}) if coding_agent_enabled() else None
         ),
     ),
     (
